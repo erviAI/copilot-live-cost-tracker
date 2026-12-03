@@ -188,10 +188,12 @@ Restart VS Code so the Agent Host picks the setting up. The extension then reads
 |------|------|
 | `<VS Code user data>/agent-host/otel/agent-host-traces.db` (e.g. `%APPDATA%\Code\agent-host\otel\`) | Model calls, tokens, cache read/write, tool calls |
 | `~/.copilot/session-store.db` (or `$COPILOT_HOME`) | Session titles and repository |
+| `~/.copilot/session-state/<session-id>/events.jsonl` | Prompt text for each per-prompt row |
 
 Set `copilotLiveCostTracker.agentHost.enabled` to `false` to exclude them.
-Harness traces carry no per-prompt labels, so a session's prompts are shown
-grouped by trace rather than one row per prompt.
+A harness session's cost is broken down per prompt: model calls are grouped by
+the prompt (interaction) that triggered them, and tool calls by the prompt
+running when they started.
 
 ## Known Limitations
 

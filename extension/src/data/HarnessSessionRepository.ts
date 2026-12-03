@@ -1,10 +1,15 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import type { ISessionTitleResolver } from './interfaces.js';
+import * as readline from 'readline';
+import type { ISessionTitleResolver, ITurnLabelProvider } from './interfaces.js';
 import { openDatabase, type Database } from './sqlite.js';
 
 const MAX_TITLE_CHARS = 60;
+/** Matches the built-in Chat prompt label length. */
+const MAX_LABEL_CHARS = 50;
+/** Session ids become a path segment; anything else is rejected. */
+const SAFE_SESSION_ID = /^[\w-]+$/;
 
 /**
  * Copilot home that holds the harness `session-store.db`: `COPILOT_HOME` when
@@ -16,17 +21,57 @@ export function resolveCopilotHome(env: NodeJS.ProcessEnv = process.env): string
 }
 
 /**
- * Resolves titles and workspaces for Copilot harness (Agent Host) sessions from
- * the Copilot SDK's `session-store.db`. Session ids there equal the trace DB's
- * `conversation_id`. Best-effort: an absent or unreadable DB yields empty maps.
+ * Resolves titles, workspaces and prompt labels for Copilot harness (Agent Host)
+ * sessions from the Copilot SDK's `session-store.db` and per-session
+ * `session-state/<id>/events.jsonl`. Session ids there equal the trace DB's
+ * `conversation_id`. Best-effort: absent or unreadable files yield empty maps.
  */
-export class HarnessSessionRepository implements ISessionTitleResolver {
+export class HarnessSessionRepository implements ISessionTitleResolver, ITurnLabelProvider {
   private titles: Map<string, string> | null = null;
   private workspaces: Map<string, string> | null = null;
+  /** Prompt labels per session, reused while the events file is unchanged. */
+  private readonly labelCache = new Map<string, { stamp: string; labels: Map<string, string> }>();
   private readonly dbPath: string;
+  private readonly sessionStateDir: string;
 
   constructor(copilotHome: string = resolveCopilotHome()) {
     this.dbPath = path.join(copilotHome, 'session-store.db');
+    this.sessionStateDir = path.join(copilotHome, 'session-state');
+  }
+
+  /**
+   * Map interaction id → user prompt label. Harness spans use the interaction id
+   * as their turn (trace) key, so these label the per-prompt rows. Prompts sent
+   * by agents (subagent tasks) carry a `source` and are skipped.
+   */
+  async getTurnLabels(sessionId: string): Promise<Map<string, string>> {
+    if (!SAFE_SESSION_ID.test(sessionId)) return new Map();
+    const file = path.join(this.sessionStateDir, sessionId, 'events.jsonl');
+    let stamp: string;
+    try {
+      const stat = await fs.promises.stat(file);
+      stamp = `${stat.mtimeMs}:${stat.size}`;
+    } catch {
+      return new Map();
+    }
+    const cached = this.labelCache.get(sessionId);
+    if (cached?.stamp === stamp) return cached.labels;
+
+    const labels = new Map<string, string>();
+    try {
+      const lines = readline.createInterface({ input: fs.createReadStream(file, 'utf8'), crlfDelay: Infinity });
+      for await (const line of lines) {
+        if (!line.includes('"user.message"')) continue;
+        const prompt = parseUserPrompt(line);
+        if (prompt && !labels.has(prompt.interactionId)) {
+          labels.set(prompt.interactionId, toLabel(prompt.content));
+        }
+      }
+    } catch {
+      return labels;
+    }
+    this.labelCache.set(sessionId, { stamp, labels });
+    return labels;
   }
 
   async isAvailable(): Promise<boolean> {
@@ -90,7 +135,27 @@ export class HarnessSessionRepository implements ISessionTitleResolver {
 
   dispose(): void {
     this.invalidateCache();
+    this.labelCache.clear();
   }
+}
+
+/** A user-typed prompt from an `events.jsonl` line, or null for anything else. */
+export function parseUserPrompt(line: string): { interactionId: string; content: string } | null {
+  let event: { type?: unknown; data?: { interactionId?: unknown; content?: unknown; source?: unknown } };
+  try {
+    event = JSON.parse(line) as typeof event;
+  } catch {
+    return null;
+  }
+  const data = event.data;
+  if (event.type !== 'user.message' || !data || data.source) return null;
+  if (typeof data.interactionId !== 'string' || typeof data.content !== 'string') return null;
+  const content = data.content.replace(/\s+/g, ' ').trim();
+  return content ? { interactionId: data.interactionId, content } : null;
+}
+
+function toLabel(text: string): string {
+  return text.length > MAX_LABEL_CHARS ? text.slice(0, MAX_LABEL_CHARS) + '…' : text;
 }
 
 function toTitle(text: string | null): string | null {

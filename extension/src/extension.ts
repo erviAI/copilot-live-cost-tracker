@@ -36,9 +36,10 @@ export function activate(context: vscode.ExtensionContext): void {
   const chatSpanRepo = new AgentTracesRepository(userDir);
   const harnessSpanRepo = AgentTracesRepository.forAgentHost(userDir);
   // Built-in Copilot Chat and Copilot harness traces, read as one source.
+  const harnessSessions = new HarnessSessionRepository();
   const spanRepo = new CompositeSpanRepository([
     { name: 'Copilot Chat', repo: chatSpanRepo, enabled: () => true },
-    { name: 'Copilot harness', repo: harnessSpanRepo, enabled: isAgentHostEnabled },
+    { name: 'Copilot harness', repo: harnessSpanRepo, enabled: isAgentHostEnabled, labels: harnessSessions },
   ]);
   const debugLogsRepo = new DebugLogsRepository(userDir);
   // Resolve title sources from the same User directory as the other Copilot DBs.
@@ -46,7 +47,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const stateRepo = new StateRepository(workspaceStorageRoot, userDir);
   const titleResolver = new CompositeTitleResolver([
     { resolver: stateRepo, enabled: () => true },
-    { resolver: new HarnessSessionRepository(), enabled: isAgentHostEnabled },
+    { resolver: harnessSessions, enabled: isAgentHostEnabled },
   ]);
 
   // --- Domain Layer ---

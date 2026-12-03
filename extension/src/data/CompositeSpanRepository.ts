@@ -9,6 +9,8 @@ export interface CompositeSource {
   name: string;
   repo: TraceSource;
   enabled: () => boolean;
+  /** Prompt labels for this source's turns; defaults to the trace repository's own. */
+  labels?: ITurnLabelProvider;
 }
 
 /**
@@ -26,9 +28,9 @@ export class CompositeSpanRepository implements TraceSource {
     return enabled.filter((_, i) => checks[i]);
   }
 
-  private async collect<T>(op: string, read: (repo: TraceSource) => Promise<T>): Promise<T[]> {
+  private async collect<T>(op: string, read: (repo: TraceSource, source: CompositeSource) => Promise<T>): Promise<T[]> {
     const sources = await this.available();
-    const settled = await Promise.allSettled(sources.map(s => read(s.repo)));
+    const settled = await Promise.allSettled(sources.map(s => read(s.repo, s)));
     const results: T[] = [];
     let firstError: unknown = null;
     settled.forEach((r, i) => {
@@ -66,7 +68,7 @@ export class CompositeSpanRepository implements TraceSource {
   }
 
   async getTurnLabels(sessionId: string): Promise<Map<string, string>> {
-    const maps = await this.collect('getTurnLabels', r => r.getTurnLabels(sessionId));
+    const maps = await this.collect('getTurnLabels', (repo, source) => (source.labels ?? repo).getTurnLabels(sessionId));
     return new Map(maps.flatMap(m => [...m.entries()]));
   }
 

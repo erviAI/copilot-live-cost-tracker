@@ -48,13 +48,21 @@ function writeHarnessTraces(rows: (db: BetterSqlite3.Database) => void): void {
   db.close();
 }
 
-function insertChat(db: BetterSqlite3.Database, spanId: string, conversationId: string, startMs: number): void {
+function insertChat(db: BetterSqlite3.Database, spanId: string, conversationId: string, startMs: number, interactionId = 'interaction-1'): void {
   db.prepare(`INSERT INTO spans (span_id, trace_id, operation_name, conversation_id, chat_session_id,
       request_model, response_model, input_tokens, output_tokens, cached_tokens, reasoning_tokens,
       start_time_ms, end_time_ms, status_code, status_message)
     VALUES (?, 'trace-1', 'chat', ?, NULL, 'claude-opus-5.5', 'claude-opus-5-5', 10000, 500, 4000, 0, ?, ?, 0, '')`)
     .run(spanId, conversationId, startMs, startMs + 1000);
   db.prepare(`INSERT INTO span_attributes VALUES (?, 'gen_ai.usage.cache_write.input_tokens', '3000')`).run(spanId);
+  db.prepare(`INSERT INTO span_attributes VALUES (?, 'github.copilot.interaction_id', ?)`).run(spanId, interactionId);
+}
+
+function insertTool(db: BetterSqlite3.Database, spanId: string, conversationId: string, startMs: number): void {
+  db.prepare(`INSERT INTO spans (span_id, trace_id, operation_name, conversation_id, tool_name,
+      start_time_ms, end_time_ms, status_code)
+    VALUES (?, 'trace-1', 'execute_tool', ?, 'view', ?, ?, 0)`)
+    .run(spanId, conversationId, startMs, startMs + 100);
 }
 
 beforeEach(() => {
@@ -79,9 +87,46 @@ describe('AgentTracesRepository.forAgentHost', () => {
     expect(spans).toHaveLength(1);
     expect(spans[0]).toMatchObject({
       chatSessionId: 'sdk-session',
+      traceId: 'interaction-1',
       cacheWriteTokens: 3000,
       source: 'harness',
     });
+  });
+
+  it('splits a session-wide trace into one priced, labelled turn per prompt', async () => {
+    const t = Date.now() - 60_000;
+    writeHarnessTraces(db => {
+      insertChat(db, 'chat-1', 'sdk-session', t, 'prompt-a');
+      insertTool(db, 'tool-1', 'sdk-session', t + 2000);
+      insertChat(db, 'chat-2', 'sdk-session', t + 10_000, 'prompt-b');
+      insertTool(db, 'tool-2', 'sdk-session', t + 12_000);
+    });
+    const home = path.join(root, 'copilot');
+    const events = path.join(home, 'session-state', 'sdk-session', 'events.jsonl');
+    fs.mkdirSync(path.dirname(events), { recursive: true });
+    fs.writeFileSync(events, [
+      { type: 'user.message', data: { interactionId: 'prompt-a', content: 'Fix the build' } },
+      { type: 'user.message', data: { interactionId: 'prompt-a', content: 'subagent task', source: 'agent-x' } },
+      { type: 'assistant.message', data: { interactionId: 'prompt-a', content: 'done' } },
+      { type: 'user.message', data: { interactionId: 'prompt-b', content: 'Now   add tests' } },
+    ].map(e => JSON.stringify(e)).join('\n'));
+
+    const repo = AgentTracesRepository.forAgentHost(userDir);
+    const spans = await repo.getSpansForSession('sdk-session');
+    const tools = await repo.getToolSpansForSession('sdk-session');
+    repo.dispose();
+    const labels = await new HarnessSessionRepository(home).getTurnLabels('sdk-session');
+
+    const aggregator = new Aggregator(new CostCalculator(new PricingEngine({
+      'claude-opus-5.5': { input: 5, output: 25, cached: 0.5, cacheWrite: 6.25 },
+    })));
+    const detail = aggregator.aggregateSessionDetail('sdk-session', spans, labels, tools);
+
+    expect(detail.turns.map(turn => [turn.traceId, turn.label, turn.toolCallCount])).toEqual([
+      ['prompt-a', 'Fix the build', 1],
+      ['prompt-b', 'Now add tests', 1],
+    ]);
+    expect(detail.turns.every(turn => turn.totalCost > 0)).toBe(true);
   });
 
   it('is unavailable when the Agent Host trace DB does not exist', async () => {
