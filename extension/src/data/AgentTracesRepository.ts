@@ -1,13 +1,26 @@
 import * as path from 'path';
 import type { ISpanRepository, ITurnLabelProvider, IToolCallProvider, ICompactionSummaryProvider } from './interfaces.js';
-import type { Span, ToolCallSpan } from '../domain/models.js';
+import type { Span, SpanSource, ToolCallSpan } from '../domain/models.js';
 import { extractAssistantText } from './assistantText.js';
 import { openDatabase, type Database } from './sqlite.js';
 
 const AGENT_TRACES_RELATIVE = 'globalStorage/github.copilot-chat/agent-traces.db';
 
-/** Shared SELECT clause that aliases snake_case DB columns to camelCase Span fields */
-const SPAN_SELECT_SQL = `
+/**
+ * Agent Host (Copilot harness) trace DB, relative to VS Code's user-data root
+ * (the parent of `User`). Written when `chat.agentHost.otel.dbSpanExporter.enabled` is on.
+ */
+const AGENT_HOST_TRACES_RELATIVE = 'agent-host/otel/agent-host-traces.db';
+
+/**
+ * Session id expression. The Agent Host leaves `chat_session_id` empty and
+ * records the SDK session id as `conversation_id`, so it falls back to that.
+ */
+const SESSION_ID_SQL = 'COALESCE(s.chat_session_id, s.conversation_id)';
+
+/** SELECT clause that aliases snake_case DB columns to camelCase Span fields. */
+function spanSelectSql(sessionIdSql: string): string {
+  return `
   SELECT
     s.span_id AS spanId,
     s.trace_id AS traceId,
@@ -19,12 +32,12 @@ const SPAN_SELECT_SQL = `
     s.input_tokens AS inputTokens,
     s.output_tokens AS outputTokens,
     s.cached_tokens AS cachedTokens,
-    CAST(a.value AS INTEGER) AS cacheWriteTokens,
+    CAST(COALESCE(a.value, aw.value) AS INTEGER) AS cacheWriteTokens,
     COALESCE(s.reasoning_tokens, 0) AS reasoningTokens,
     s.start_time_ms AS startTimeMs,
     s.end_time_ms AS endTimeMs,
     s.ttft_ms AS ttftMs,
-    s.chat_session_id AS chatSessionId,
+    ${sessionIdSql} AS chatSessionId,
     s.conversation_id AS conversationId,
     s.turn_index AS turnIndex,
     s.status_code AS statusCode,
@@ -35,10 +48,14 @@ const SPAN_SELECT_SQL = `
   LEFT JOIN span_attributes a
     ON a.span_id = s.span_id
     AND a.key = 'gen_ai.usage.cache_creation.input_tokens'
+  LEFT JOIN span_attributes aw
+    ON aw.span_id = s.span_id
+    AND aw.key = 'gen_ai.usage.cache_write.input_tokens'
   LEFT JOIN span_attributes mpt
     ON mpt.span_id = s.span_id
     AND mpt.key = 'copilot_chat.request.max_prompt_tokens'
 `;
+}
 
 /** Max characters of tool result kept to bound the webview payload. */
 const MAX_TOOL_RESULT_CHARS = 4000;
@@ -55,7 +72,8 @@ const MAX_COMPACTION_SUMMARY_CHARS = 100_000;
  * SELECT for tool/function (execute_tool) spans. Extends the base span columns
  * with the captured call arguments and (capped) result from span_attributes.
  */
-const TOOL_SPAN_SELECT_SQL = `
+function toolSpanSelectSql(sessionIdSql: string): string {
+  return `
   SELECT
     s.span_id AS spanId,
     s.trace_id AS traceId,
@@ -72,7 +90,7 @@ const TOOL_SPAN_SELECT_SQL = `
     s.start_time_ms AS startTimeMs,
     s.end_time_ms AS endTimeMs,
     s.ttft_ms AS ttftMs,
-    s.chat_session_id AS chatSessionId,
+    ${sessionIdSql} AS chatSessionId,
     s.conversation_id AS conversationId,
     s.turn_index AS turnIndex,
     s.status_code AS statusCode,
@@ -89,6 +107,15 @@ const TOOL_SPAN_SELECT_SQL = `
     ON res.span_id = s.span_id
     AND res.key = 'gen_ai.tool.call.result'
 `;
+}
+
+/** Options for reading a trace DB other than the built-in Copilot Chat one. */
+export interface AgentTracesRepositoryOptions {
+  /** Absolute DB path; defaults to the built-in Copilot Chat `agent-traces.db`. */
+  dbPath?: string;
+  /** Tag applied to every span read; omitted for built-in Copilot Chat. */
+  source?: SpanSource;
+}
 
 /**
  * Reads token/span data from agent-traces.db (OpenTelemetry format).
@@ -97,14 +124,36 @@ const TOOL_SPAN_SELECT_SQL = `
 export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvider, IToolCallProvider, ICompactionSummaryProvider {
   private db: Database | null = null;
   private readonly dbPath: string;
+  private readonly source: SpanSource | undefined;
+  private readonly sessionIdSql: string;
+  private readonly spanSelect: string;
+  private readonly toolSpanSelect: string;
 
   /**
    * @param userDir Absolute path to VS Code's `User` directory
    *   (e.g. `%APPDATA%/Code/User`). Passing the resolved directory rather than
    *   assuming the `Code` product folder keeps Insiders/VSCodium working.
    */
-  constructor(userDir: string) {
-    this.dbPath = path.join(userDir, AGENT_TRACES_RELATIVE);
+  constructor(userDir: string, options: AgentTracesRepositoryOptions = {}) {
+    this.dbPath = options.dbPath ?? path.join(userDir, AGENT_TRACES_RELATIVE);
+    this.source = options.source;
+    // Built-in Chat spans without a chat_session_id are background/inline
+    // completions and must stay unattributed; only the harness falls back.
+    this.sessionIdSql = this.source === 'harness' ? SESSION_ID_SQL : 's.chat_session_id';
+    this.spanSelect = spanSelectSql(this.sessionIdSql);
+    this.toolSpanSelect = toolSpanSelectSql(this.sessionIdSql);
+  }
+
+  /** Repository for the Copilot harness (VS Code Agent Host) trace DB. */
+  static forAgentHost(userDir: string): AgentTracesRepository {
+    return new AgentTracesRepository(userDir, {
+      dbPath: path.join(path.dirname(userDir), AGENT_HOST_TRACES_RELATIVE),
+      source: 'harness',
+    });
+  }
+
+  private tag(row: Span): Span {
+    return this.source ? { ...row, source: this.source } : row;
   }
 
   private async getDb(): Promise<Database> {
@@ -127,7 +176,7 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
     const db = await this.getDb();
     // Also include subagent spans that share a trace_id with the session's spans
     // but have a tool-call ID (toolu_/call_) as their chat_session_id.
-    const sql = SPAN_SELECT_SQL + `
+    const sql = this.spanSelect + `
       WHERE s.operation_name = 'chat'
         AND (
           s.chat_session_id = ? OR s.conversation_id = ?
@@ -143,7 +192,7 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
       ORDER BY s.start_time_ms ASC
     `;
     const rows = await db.all<Span>(sql, [sessionId, sessionId, sessionId, sessionId]);
-    return rows.map(normalizeTimestamps).filter(shouldIncludeChatSpan);
+    return rows.map(normalizeTimestamps).filter(shouldIncludeChatSpan).map(s => this.tag(s));
   }
 
   /**
@@ -152,7 +201,7 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
    */
   async getToolSpansForSession(sessionId: string): Promise<Span[]> {
     const db = await this.getDb();
-    const sql = TOOL_SPAN_SELECT_SQL + `
+    const sql = this.toolSpanSelect + `
       WHERE s.operation_name = 'execute_tool'
         AND (
           s.chat_session_id = ? OR s.conversation_id = ?
@@ -165,7 +214,7 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
       ORDER BY s.start_time_ms ASC
     `;
     const rows = await db.all<Span>(sql, [sessionId, sessionId, sessionId, sessionId]);
-    return rows.map(normalizeTimestamps);
+    return rows.map(normalizeTimestamps).map(s => this.tag(s));
   }
 
   /**
@@ -180,7 +229,7 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
         s.trace_id AS traceId,
         s.parent_span_id AS parentSpanId,
         s.tool_name AS toolName,
-        s.chat_session_id AS chatSessionId,
+        ${this.sessionIdSql} AS chatSessionId,
         s.conversation_id AS conversationId,
         s.status_code AS statusCode,
         s.start_time_ms AS startTimeMs,
@@ -229,7 +278,7 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
 
   async getSpansSince(timestampMs: number): Promise<Span[]> {
     const db = await this.getDb();
-    const sql = SPAN_SELECT_SQL + `
+    const sql = this.spanSelect + `
       WHERE s.operation_name = 'chat'
         AND s.start_time_ms >= ?
       ORDER BY s.start_time_ms ASC
@@ -238,7 +287,7 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
     // stores microseconds. Normalization happens in JS below.
     const rawBound = Math.min(timestampMs, Math.floor(timestampMs / 1000));
     const rows = await db.all<Span>(sql, [rawBound]);
-    const normalized = rows.map(normalizeTimestamps).filter(shouldIncludeChatSpan);
+    const normalized = rows.map(normalizeTimestamps).filter(shouldIncludeChatSpan).map(s => this.tag(s));
     // Final filter in ms-space after normalization.
     return normalized.filter(s => s.startTimeMs >= timestampMs);
   }

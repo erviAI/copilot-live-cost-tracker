@@ -3,6 +3,12 @@
  * All types are plain data structures — no behavior.
  */
 
+/**
+ * Where a span was recorded. Absent means built-in Copilot Chat
+ * (`agent-traces.db`); `harness` is the Copilot harness / VS Code Agent Host.
+ */
+export type SpanSource = 'harness';
+
 /** Raw span data from agent-traces.db */
 export interface Span {
   spanId: string;
@@ -44,6 +50,8 @@ export interface Span {
   toolArgs?: string | null;
   /** Tool call result/output, populated only for execute_tool spans (capped). */
   toolResult?: string | null;
+  /** Recording source; absent for built-in Copilot Chat. */
+  source?: SpanSource;
 }
 
 /** Full user/assistant text for a single turn (from session-store.db). */
@@ -172,6 +180,8 @@ export interface SessionInfo {
   byModel: ModelCost[];
   /** Tool-call distribution for this session; absent when tool data is unavailable. */
   byTool?: ToolUsageStat[];
+  /** Recording source; absent for built-in Copilot Chat. */
+  source?: SpanSource;
 }
 
 /** Daily bucket for the 7-day chart */

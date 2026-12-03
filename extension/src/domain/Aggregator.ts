@@ -404,6 +404,7 @@ export class Aggregator {
         byTool: toolSpansBySession && toolCosts
           ? toolUsageFromSpans(toolSpansBySession.get(sessionId) ?? [], toolCosts)
           : undefined,
+        ...(sessionSpans.some(s => s.source === 'harness') ? { source: 'harness' as const } : {}),
       });
     }
 

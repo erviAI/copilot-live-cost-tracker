@@ -198,6 +198,11 @@
           ],
           "description": "Where to read cost data from. agent-traces.db is the recommended source as it includes accurate cache read/write token counts."
         },
+        "copilotLiveCostTracker.agentHost.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Include Copilot harness sessions (VS Code Agents view / Agent Host) in costs and session lists. Requires `#chat.agentHost.otel.dbSpanExporter.enabled#` so VS Code writes `agent-host/otel/agent-host-traces.db`."
+        },
         "copilotLiveCostTracker.history.enabled": {
           "type": "boolean",
           "default": true,

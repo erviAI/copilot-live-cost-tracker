@@ -133,6 +133,7 @@ All settings are under `copilotLiveCostTracker.*` in VS Code Settings:
 | `budget.notifications.enabled` | `false` | Show popup notifications when a threshold is crossed. Off by default — status bar and dashboard indicators still change color either way |
 | `pricingOverrides` | `{}` | Custom model pricing (per 1M tokens) — see example below |
 | `costDataSource` | `agent-traces-only` | Data source strategy: `agent-traces-only` (recommended) or `with-fallback` (use debug logs when `agent-traces.db` is unavailable; cache-write data is then missing) |
+| `agentHost.enabled` | `true` | Include Copilot harness sessions (VS Code Agents view) — see [Copilot harness sessions](#copilot-harness-sessions) |
 | `history.enabled` | `true` | Persist daily aggregates to disk |
 | `history.retentionDays` | `90` | Days to keep history files |
 | `history.scrapeInterval` | `30` | Poll cycles between history writes (30 cycles ≈ 5 min at the default 10s polling) |
@@ -165,9 +166,32 @@ hardcoded):
 | Source | Data | Notes |
 |--------|------|-------|
 | `agent-traces.db` | Token counts, model, timing, cache read/write | Primary source (recommended) |
+| `agent-host-traces.db` | Same, for Copilot harness sessions | See [Copilot harness sessions](#copilot-harness-sessions) |
 | Debug logs (`main.jsonl`) | Token counts, model, timing | Fallback; no cache-write data |
 | `session-store.db` | Session metadata | Names, timestamps, branches |
 | `state.vscdb` | Chat session titles | User-visible conversation names |
+
+### Copilot harness sessions
+
+Sessions run through the Copilot harness (VS Code's **Agents** view / Agent Host)
+are recorded separately from built-in Copilot Chat. They are merged into the
+same totals, status bar, budgets, and session lists, tagged with a **harness**
+badge. To capture them, enable VS Code's Agent Host trace exporter:
+
+```jsonc
+"chat.agentHost.otel.dbSpanExporter.enabled": true
+```
+
+Restart VS Code so the Agent Host picks the setting up. The extension then reads:
+
+| File | Data |
+|------|------|
+| `<VS Code user data>/agent-host/otel/agent-host-traces.db` (e.g. `%APPDATA%\Code\agent-host\otel\`) | Model calls, tokens, cache read/write, tool calls |
+| `~/.copilot/session-store.db` (or `$COPILOT_HOME`) | Session titles and repository |
+
+Set `copilotLiveCostTracker.agentHost.enabled` to `false` to exclude them.
+Harness traces carry no per-prompt labels, so a session's prompts are shown
+grouped by trace rather than one row per prompt.
 
 ## Known Limitations
 

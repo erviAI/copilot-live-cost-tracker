@@ -1037,7 +1037,9 @@ export class SidebarWebviewProvider implements vscode.WebviewViewProvider, vscod
           '<li class="session-item" data-session-id="' + escapeHtml(s.sessionId) + '">' +
           '<div class="session-header">' +
           '<div class="session-info"><div class="session-title">' +
-          '<span class="chevron">&#9654;</span> ' + escapeHtml(s.title) + '</div><div class="session-meta">' +
+          '<span class="chevron">&#9654;</span> ' +
+          (s.source === 'harness' ? '<span class="origin-badge" title="Copilot harness session (VS Code Agents view)">harness</span> ' : '') +
+          escapeHtml(s.title) + '</div><div class="session-meta">' +
           (s.workspace ? '<span class="session-repo">' + escapeHtml(s.workspace) + '</span> \\u00b7 ' : '') +
           (s.model ? escapeHtml(shortModel(s.model)) + ' \\u00b7 ' : '') + s.modelTurns + ' requests \\u00b7 ' + timeAgo(s.endedAt) +
           '</div></div><span class="session-cost"' + costTitle(s.totalCost) + '>' + formatCost(s.totalCost) + '</span></div>' +

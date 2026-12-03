@@ -17,6 +17,11 @@ export function isOtelDbSpanExporterEnabled(): boolean {
   return vscode.workspace.getConfiguration().get<boolean>(OTEL_DB_SPAN_EXPORTER_SETTING, false);
 }
 
+/** Whether Copilot harness (VS Code Agent Host) sessions are read. */
+export function isAgentHostEnabled(): boolean {
+  return vscode.workspace.getConfiguration(SECTION).get<boolean>('agentHost.enabled', true);
+}
+
 /** Clamp a number to a sane range, falling back to a default for non-finite input. */
 function clamp(value: number, min: number, max: number, fallback: number): number {
   if (!Number.isFinite(value)) return fallback;

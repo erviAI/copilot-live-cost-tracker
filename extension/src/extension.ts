@@ -2,6 +2,9 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 
 import { AgentTracesRepository } from './data/AgentTracesRepository.js';
+import { CompositeSpanRepository } from './data/CompositeSpanRepository.js';
+import { CompositeTitleResolver } from './data/CompositeTitleResolver.js';
+import { HarnessSessionRepository } from './data/HarnessSessionRepository.js';
 import { DebugLogsRepository } from './data/DebugLogsRepository.js';
 import { StateRepository } from './data/StateRepository.js';
 import { disposeWorker } from './data/sqlite.js';
@@ -15,7 +18,7 @@ import { StatusBarController } from './presentation/StatusBarController.js';
 import { SidebarWebviewProvider } from './presentation/SidebarWebviewProvider.js';
 import { DashboardPanel } from './presentation/DashboardPanel.js';
 import { VsCodeNotifier } from './presentation/VsCodeNotifier.js';
-import { getPollingInterval, getBudgetThresholds, getPricingOverrides, getCostDataSource, getHistoryEnabled, getHistoryRetentionDays, getHistoryScrapeInterval, isOtelDbSpanExporterEnabled, OTEL_DB_SPAN_EXPORTER_SETTING } from './config.js';
+import { getPollingInterval, getBudgetThresholds, getPricingOverrides, getCostDataSource, getHistoryEnabled, getHistoryRetentionDays, getHistoryScrapeInterval, isOtelDbSpanExporterEnabled, OTEL_DB_SPAN_EXPORTER_SETTING, isAgentHostEnabled } from './config.js';
 import { createLogger } from './logger.js';
 
 let _trackingService: CostTrackingService | null = null;
@@ -30,11 +33,21 @@ export function activate(context: vscode.ExtensionContext): void {
   const userDir = path.dirname(path.dirname(context.globalStorageUri.fsPath));
 
   // --- Data Layer ---
-  const spanRepo = new AgentTracesRepository(userDir);
+  const chatSpanRepo = new AgentTracesRepository(userDir);
+  const harnessSpanRepo = AgentTracesRepository.forAgentHost(userDir);
+  // Built-in Copilot Chat and Copilot harness traces, read as one source.
+  const spanRepo = new CompositeSpanRepository([
+    { name: 'Copilot Chat', repo: chatSpanRepo, enabled: () => true },
+    { name: 'Copilot harness', repo: harnessSpanRepo, enabled: isAgentHostEnabled },
+  ]);
   const debugLogsRepo = new DebugLogsRepository(userDir);
   // Resolve title sources from the same User directory as the other Copilot DBs.
   const workspaceStorageRoot = path.join(userDir, 'workspaceStorage');
   const stateRepo = new StateRepository(workspaceStorageRoot, userDir);
+  const titleResolver = new CompositeTitleResolver([
+    { resolver: stateRepo, enabled: () => true },
+    { resolver: new HarnessSessionRepository(), enabled: isAgentHostEnabled },
+  ]);
 
   // --- Domain Layer ---
   const pricingEngine = new PricingEngine(getPricingOverrides());
@@ -44,18 +57,18 @@ export function activate(context: vscode.ExtensionContext): void {
   // --- Services ---
   const trackingService = new CostTrackingService(
     spanRepo,
-    stateRepo,
+    titleResolver,
     aggregator,
     getPollingInterval,
     debugLogsRepo,
     getCostDataSource,
-    spanRepo, // AgentTracesRepository also provides per-turn labels
+    spanRepo, // Trace repositories also provide per-turn labels
     spanRepo, // ...and tool/function call spans
     stateRepo, // ...and full per-turn prompt/response text (session-store.db)
     // Per-call assistant text. Independent of `costDataSource` — this is display
     // text, not cost data, so the agent-traces-only setting must not suppress it.
     debugLogsRepo,
-    spanRepo // ...and compaction summaries, which only agent-traces.db records
+    spanRepo // ...and compaction summaries, which only trace DBs record
   );
   _trackingService = trackingService;
 
@@ -147,6 +160,9 @@ export function activate(context: vscode.ExtensionContext): void {
         trackingService.setScrapeInterval(getHistoryScrapeInterval());
         trackingService.onConfigurationChanged();
       }
+      if (e.affectsConfiguration('copilotLiveCostTracker.agentHost.enabled')) {
+        void trackingService.refresh();
+      }
       // Re-arm the alert debounce when notifications are toggled, so enabling
       // them mid-session still surfaces an already-breached threshold instead of
       // it being swallowed as "already fired" while popups were suppressed.
@@ -167,7 +183,7 @@ export function activate(context: vscode.ExtensionContext): void {
     sidebarProvider,
     spanRepo,
     debugLogsRepo,
-    stateRepo
+    titleResolver
   );
 }
 

@@ -325,7 +325,8 @@ export class CostTrackingService implements vscode.Disposable {
           if (await this.backfillRepo.isAvailable()) {
             const raw = await this.backfillRepo.getSpansSince(sevenDaysAgo);
             backfillSpans = tracesAvailable
-              ? filterDaysCoveredByTraces(raw, traceSpans)
+              // Harness traces never cover built-in Chat days.
+              ? filterDaysCoveredByTraces(raw, traceSpans.filter(s => !s.source))
               : raw;
           }
         } catch (err) {
