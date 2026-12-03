@@ -93,7 +93,7 @@ describe('AgentTracesRepository.forAgentHost', () => {
     });
   });
 
-  it('splits a session-wide trace into one priced, labelled turn per prompt', async () => {
+  it('splits a session-wide trace into one priced turn per prompt, with its text', async () => {
     const t = Date.now() - 60_000;
     writeHarnessTraces(db => {
       insertChat(db, 'chat-1', 'sdk-session', t, 'prompt-a');
@@ -105,26 +105,30 @@ describe('AgentTracesRepository.forAgentHost', () => {
     const events = path.join(home, 'session-state', 'sdk-session', 'events.jsonl');
     fs.mkdirSync(path.dirname(events), { recursive: true });
     fs.writeFileSync(events, [
-      { type: 'user.message', data: { interactionId: 'prompt-a', content: 'Fix the build' } },
-      { type: 'user.message', data: { interactionId: 'prompt-a', content: 'subagent task', source: 'agent-x' } },
-      { type: 'assistant.message', data: { interactionId: 'prompt-a', content: 'done' } },
-      { type: 'user.message', data: { interactionId: 'prompt-b', content: 'Now   add tests' } },
+      { type: 'user.message', data: { interactionId: 'prompt-a', messageId: 'u1', content: 'Fix the build' } },
+      { type: 'user.message', data: { interactionId: 'prompt-a', messageId: 'u2', content: 'subagent task', source: 'agent-x' } },
+      { type: 'assistant.message', data: { interactionId: 'prompt-a', originatingMessageId: 'u1', content: 'Looking', toolRequests: [{}] } },
+      { type: 'assistant.message', data: { interactionId: 'prompt-a', originatingMessageId: 'u2', content: 'subagent report', toolRequests: [] } },
+      { type: 'assistant.message', data: { interactionId: 'prompt-a', originatingMessageId: 'u1', content: 'Build fixed.', toolRequests: [] } },
+      { type: 'user.message', data: { interactionId: 'prompt-b', messageId: 'u3', content: 'Now   add tests' } },
     ].map(e => JSON.stringify(e)).join('\n'));
 
     const repo = AgentTracesRepository.forAgentHost(userDir);
     const spans = await repo.getSpansForSession('sdk-session');
     const tools = await repo.getToolSpansForSession('sdk-session');
     repo.dispose();
-    const labels = await new HarnessSessionRepository(home).getTurnLabels('sdk-session');
+    const sessions = new HarnessSessionRepository(home);
+    const labels = await sessions.getTurnLabels('sdk-session');
+    const texts = await sessions.getTurnTexts('sdk-session');
 
     const aggregator = new Aggregator(new CostCalculator(new PricingEngine({
       'claude-opus-5.5': { input: 5, output: 25, cached: 0.5, cacheWrite: 6.25 },
     })));
-    const detail = aggregator.aggregateSessionDetail('sdk-session', spans, labels, tools);
+    const detail = aggregator.aggregateSessionDetail('sdk-session', spans, labels, tools, texts);
 
-    expect(detail.turns.map(turn => [turn.traceId, turn.label, turn.toolCallCount])).toEqual([
-      ['prompt-a', 'Fix the build', 1],
-      ['prompt-b', 'Now add tests', 1],
+    expect(detail.turns.map(turn => [turn.traceId, turn.label, turn.toolCallCount, turn.promptText, turn.responseText])).toEqual([
+      ['prompt-a', 'Fix the build', 1, 'Fix the build', 'Build fixed.'],
+      ['prompt-b', 'Now add tests', 1, 'Now   add tests', null],
     ]);
     expect(detail.turns.every(turn => turn.totalCost > 0)).toBe(true);
   });

@@ -198,8 +198,8 @@ export class StateRepository implements ISessionTitleResolver, ITurnTextProvider
       for (const row of rows) {
         if (row.turn_index == null) continue;
         result.set(row.turn_index, {
-          userMessage: cap(row.user_message),
-          assistantResponse: cap(row.assistant_response),
+          userMessage: capTurnText(row.user_message),
+          assistantResponse: capTurnText(row.assistant_response),
         });
       }
     } catch {
@@ -297,7 +297,7 @@ function resolveWorkspaceName(storageRoot: string, wsDir: string): string | null
 }
 
 /** Trim and cap a turn-text field; returns null for empty/missing values. */
-function cap(value: string | null | undefined): string | null {
+export function capTurnText(value: string | null | undefined): string | null {
   if (!value) return null;
   const trimmed = value.trim();
   if (!trimmed) return null;

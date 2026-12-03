@@ -2,8 +2,10 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as readline from 'readline';
-import type { ISessionTitleResolver, ITurnLabelProvider } from './interfaces.js';
+import type { ISessionTitleResolver, ITurnLabelProvider, ITurnTextProvider } from './interfaces.js';
+import type { TurnText } from '../domain/models.js';
 import { openDatabase, type Database } from './sqlite.js';
+import { capTurnText } from './StateRepository.js';
 
 const MAX_TITLE_CHARS = 60;
 /** Matches the built-in Chat prompt label length. */
@@ -26,11 +28,11 @@ export function resolveCopilotHome(env: NodeJS.ProcessEnv = process.env): string
  * `session-state/<id>/events.jsonl`. Session ids there equal the trace DB's
  * `conversation_id`. Best-effort: absent or unreadable files yield empty maps.
  */
-export class HarnessSessionRepository implements ISessionTitleResolver, ITurnLabelProvider {
+export class HarnessSessionRepository implements ISessionTitleResolver, ITurnLabelProvider, ITurnTextProvider {
   private titles: Map<string, string> | null = null;
   private workspaces: Map<string, string> | null = null;
-  /** Prompt labels per session, reused while the events file is unchanged. */
-  private readonly labelCache = new Map<string, { stamp: string; labels: Map<string, string> }>();
+  /** Per-prompt text per session, reused while the events file is unchanged. */
+  private readonly promptCache = new Map<string, { stamp: string; prompts: Map<string, TurnText> }>();
   private readonly dbPath: string;
   private readonly sessionStateDir: string;
 
@@ -41,10 +43,27 @@ export class HarnessSessionRepository implements ISessionTitleResolver, ITurnLab
 
   /**
    * Map interaction id → user prompt label. Harness spans use the interaction id
-   * as their turn (trace) key, so these label the per-prompt rows. Prompts sent
-   * by agents (subagent tasks) carry a `source` and are skipped.
+   * as their turn (trace) key, so these label the per-prompt rows.
    */
   async getTurnLabels(sessionId: string): Promise<Map<string, string>> {
+    const labels = new Map<string, string>();
+    for (const [interactionId, text] of await this.readPrompts(sessionId)) {
+      if (text.userMessage) labels.set(interactionId, toLabel(text.userMessage));
+    }
+    return labels;
+  }
+
+  /** Map interaction id → full prompt and final assistant response. */
+  async getTurnTexts(sessionId: string): Promise<Map<string, TurnText>> {
+    return this.readPrompts(sessionId);
+  }
+
+  /**
+   * Read user prompts and final answers per interaction from `events.jsonl`.
+   * Subagent tasks (user messages with a `source`) and the replies to them are
+   * skipped so only what the user typed and saw is kept.
+   */
+  private async readPrompts(sessionId: string): Promise<Map<string, TurnText>> {
     if (!SAFE_SESSION_ID.test(sessionId)) return new Map();
     const file = path.join(this.sessionStateDir, sessionId, 'events.jsonl');
     let stamp: string;
@@ -54,24 +73,40 @@ export class HarnessSessionRepository implements ISessionTitleResolver, ITurnLab
     } catch {
       return new Map();
     }
-    const cached = this.labelCache.get(sessionId);
-    if (cached?.stamp === stamp) return cached.labels;
+    const cached = this.promptCache.get(sessionId);
+    if (cached?.stamp === stamp) return cached.prompts;
 
-    const labels = new Map<string, string>();
+    const prompts = new Map<string, TurnText>();
+    const agentMessageIds = new Set<string>();
+    /** Final answer (no tool requests) and last text seen, per interaction. */
+    const answers = new Map<string, { final: string | null; last: string | null }>();
     try {
       const lines = readline.createInterface({ input: fs.createReadStream(file, 'utf8'), crlfDelay: Infinity });
       for await (const line of lines) {
-        if (!line.includes('"user.message"')) continue;
-        const prompt = parseUserPrompt(line);
-        if (prompt && !labels.has(prompt.interactionId)) {
-          labels.set(prompt.interactionId, toLabel(prompt.content));
+        if (line.includes('"user.message"')) {
+          const prompt = parseUserPrompt(line);
+          if (prompt?.agentMessageId) agentMessageIds.add(prompt.agentMessageId);
+          else if (prompt && !prompts.has(prompt.interactionId)) {
+            prompts.set(prompt.interactionId, { userMessage: capTurnText(prompt.content), assistantResponse: null });
+          }
+        } else if (line.includes('"assistant.message"')) {
+          const reply = parseAssistantReply(line);
+          if (!reply || (reply.originatingMessageId && agentMessageIds.has(reply.originatingMessageId))) continue;
+          const answer = answers.get(reply.interactionId) ?? { final: null, last: null };
+          answer.last = reply.content;
+          if (!reply.requestsTools) answer.final = reply.content;
+          answers.set(reply.interactionId, answer);
         }
       }
     } catch {
-      return labels;
+      return prompts;
     }
-    this.labelCache.set(sessionId, { stamp, labels });
-    return labels;
+    for (const [interactionId, text] of prompts) {
+      const answer = answers.get(interactionId);
+      text.assistantResponse = capTurnText(answer?.final ?? answer?.last ?? null);
+    }
+    this.promptCache.set(sessionId, { stamp, prompts });
+    return prompts;
   }
 
   async isAvailable(): Promise<boolean> {
@@ -135,27 +170,65 @@ export class HarnessSessionRepository implements ISessionTitleResolver, ITurnLab
 
   dispose(): void {
     this.invalidateCache();
-    this.labelCache.clear();
+    this.promptCache.clear();
   }
 }
 
-/** A user-typed prompt from an `events.jsonl` line, or null for anything else. */
-export function parseUserPrompt(line: string): { interactionId: string; content: string } | null {
-  let event: { type?: unknown; data?: { interactionId?: unknown; content?: unknown; source?: unknown } };
+type EventLine = {
+  type?: unknown;
+  data?: {
+    interactionId?: unknown;
+    messageId?: unknown;
+    originatingMessageId?: unknown;
+    content?: unknown;
+    source?: unknown;
+    toolRequests?: unknown;
+  };
+};
+
+function parseEvent(line: string, type: string): EventLine['data'] | null {
   try {
-    event = JSON.parse(line) as typeof event;
+    const event = JSON.parse(line) as EventLine;
+    return event.type === type && event.data ? event.data : null;
   } catch {
     return null;
   }
-  const data = event.data;
-  if (event.type !== 'user.message' || !data || data.source) return null;
-  if (typeof data.interactionId !== 'string' || typeof data.content !== 'string') return null;
-  const content = data.content.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * A prompt from an `events.jsonl` `user.message` line. Prompts sent by an agent
+ * (subagent tasks carry a `source`) only report their message id, so replies to
+ * them can be ignored.
+ */
+export function parseUserPrompt(line: string): { interactionId: string; content: string; agentMessageId?: string } | null {
+  const data = parseEvent(line, 'user.message');
+  if (!data || typeof data.interactionId !== 'string' || typeof data.content !== 'string') return null;
+  if (data.source) {
+    return typeof data.messageId === 'string'
+      ? { interactionId: data.interactionId, content: '', agentMessageId: data.messageId }
+      : null;
+  }
+  const content = data.content.trim();
   return content ? { interactionId: data.interactionId, content } : null;
 }
 
+/** Assistant text from an `events.jsonl` `assistant.message` line, if it has any. */
+function parseAssistantReply(line: string): { interactionId: string; content: string; requestsTools: boolean; originatingMessageId: string | null } | null {
+  const data = parseEvent(line, 'assistant.message');
+  if (!data || typeof data.interactionId !== 'string' || typeof data.content !== 'string') return null;
+  const content = data.content.trim();
+  if (!content) return null;
+  return {
+    interactionId: data.interactionId,
+    content,
+    requestsTools: Array.isArray(data.toolRequests) && data.toolRequests.length > 0,
+    originatingMessageId: typeof data.originatingMessageId === 'string' ? data.originatingMessageId : null,
+  };
+}
+
 function toLabel(text: string): string {
-  return text.length > MAX_LABEL_CHARS ? text.slice(0, MAX_LABEL_CHARS) + '…' : text;
+  const flat = text.replace(/\s+/g, ' ');
+  return flat.length > MAX_LABEL_CHARS ? flat.slice(0, MAX_LABEL_CHARS) + '…' : flat;
 }
 
 function toTitle(text: string | null): string | null {

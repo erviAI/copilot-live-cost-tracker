@@ -71,7 +71,7 @@ A live dashboard in the Activity Bar sidebar (plus a full-window panel), refresh
 - **VS Code 1.125 or later** — including Insiders, VSCodium, and portable installs
 - GitHub Copilot Chat extension installed (this is where the usage data comes from)
 - **Node.js 24 on your PATH** — the extension reads `agent-traces.db` through a background worker that runs your host's **system Node.js**, *not* the runtime bundled with VS Code. Node 24 (the version the native SQLite binding is built for) must be installed and on `PATH`.
-- **OpenTelemetry tracing enabled** in Copilot Chat (`github.copilot.chat.otel.dbSpanExporter.enabled`) — this is what populates the data source. Run **Copilot Live Cost & Token Tracker: Enable OpenTelemetry Tracing**, or accept the prompt the extension shows on first run.
+- **OpenTelemetry tracing enabled** in Copilot Chat (`github.copilot.chat.otel.dbSpanExporter.enabled`) — this is what populates the data source. Run **Copilot Live Cost & Token Tracker: Enable OpenTelemetry Tracing**, or accept the prompt the extension shows on first run. The same command also enables Copilot harness tracing (`chat.agentHost.otel.dbSpanExporter.enabled`) while `agentHost.enabled` is on.
 
 ## Installation
 
@@ -115,7 +115,7 @@ Per-model rows may carry a small badge:
 | `Copilot Live Cost & Token Tracker: Reset Session Tracking` | Reset the current session counter and budget alerts |
 | `Copilot Live Cost & Token Tracker: Open Dashboard` | Open the full-window dashboard |
 | `Copilot Live Cost & Token Tracker: Open Settings` | Jump to extension settings |
-| `Copilot Live Cost & Token Tracker: Enable OpenTelemetry Tracing` | Turn on the Copilot setting that populates the data source |
+| `Copilot Live Cost & Token Tracker: Enable OpenTelemetry Tracing` | Turn on the Copilot settings that populate the data sources (Chat, and the Copilot harness while `agentHost.enabled` is on) |
 
 ### Configuration
 
@@ -182,13 +182,15 @@ badge. To capture them, enable VS Code's Agent Host trace exporter:
 "chat.agentHost.otel.dbSpanExporter.enabled": true
 ```
 
-Restart VS Code so the Agent Host picks the setting up. The extension then reads:
+**Enable OpenTelemetry Tracing** sets it for you, and once you have used the
+Agents view the extension prompts if it is off. Restart VS Code so the Agent
+Host picks the setting up. The extension then reads:
 
 | File | Data |
 |------|------|
 | `<VS Code user data>/agent-host/otel/agent-host-traces.db` (e.g. `%APPDATA%\Code\agent-host\otel\`) | Model calls, tokens, cache read/write, tool calls |
 | `~/.copilot/session-store.db` (or `$COPILOT_HOME`) | Session titles and repository |
-| `~/.copilot/session-state/<session-id>/events.jsonl` | Prompt text for each per-prompt row |
+| `~/.copilot/session-state/<session-id>/events.jsonl` | Prompt and response text for each per-prompt row |
 
 Set `copilotLiveCostTracker.agentHost.enabled` to `false` to exclude them.
 A harness session's cost is broken down per prompt: model calls are grouped by

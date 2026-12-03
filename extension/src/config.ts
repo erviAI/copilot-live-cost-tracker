@@ -12,14 +12,29 @@ const MAX_BUDGET_THRESHOLD = 1_000_000;
  */
 export const OTEL_DB_SPAN_EXPORTER_SETTING = 'github.copilot.chat.otel.dbSpanExporter.enabled';
 
-/** Whether Copilot Chat's OTel DB span exporter is enabled (data source prerequisite). */
-export function isOtelDbSpanExporterEnabled(): boolean {
-  return vscode.workspace.getConfiguration().get<boolean>(OTEL_DB_SPAN_EXPORTER_SETTING, false);
-}
-
 /** Whether Copilot harness (VS Code Agent Host) sessions are read. */
 export function isAgentHostEnabled(): boolean {
   return vscode.workspace.getConfiguration(SECTION).get<boolean>('agentHost.enabled', true);
+}
+
+/**
+ * VS Code setting that makes the Agent Host (Copilot harness) persist its spans
+ * to `agent-host/otel/agent-host-traces.db`. Read when the Agent Host starts.
+ */
+export const AGENT_HOST_OTEL_DB_SPAN_EXPORTER_SETTING = 'chat.agentHost.otel.dbSpanExporter.enabled';
+
+/**
+ * Trace exporter settings that are still off: Copilot Chat's always, the Agent
+ * Host's only when `includeHarness` (harness tracking wanted).
+ */
+export function getMissingOtelSettings(includeHarness: boolean): string[] {
+  const config = vscode.workspace.getConfiguration();
+  const missing: string[] = [];
+  if (!config.get<boolean>(OTEL_DB_SPAN_EXPORTER_SETTING, false)) missing.push(OTEL_DB_SPAN_EXPORTER_SETTING);
+  if (includeHarness && !config.get<boolean>(AGENT_HOST_OTEL_DB_SPAN_EXPORTER_SETTING, false)) {
+    missing.push(AGENT_HOST_OTEL_DB_SPAN_EXPORTER_SETTING);
+  }
+  return missing;
 }
 
 /** Clamp a number to a sane range, falling back to a default for non-finite input. */

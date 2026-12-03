@@ -1,4 +1,21 @@
-import type { ISessionTitleResolver } from './interfaces.js';
+import type { ISessionTitleResolver, ITurnTextProvider } from './interfaces.js';
+import type { TurnText } from '../domain/models.js';
+
+/** Merges per-turn text from several providers; disabled or failing ones are skipped. */
+export class CompositeTurnTextProvider implements ITurnTextProvider {
+  constructor(private readonly sources: { provider: ITurnTextProvider; enabled: () => boolean }[]) {}
+
+  async getTurnTexts(sessionId: string): Promise<Map<number | string, TurnText>> {
+    const merged = new Map<number | string, TurnText>();
+    for (const source of this.sources.filter(s => s.enabled())) {
+      const texts = await source.provider.getTurnTexts(sessionId).catch(() => new Map<number | string, TurnText>());
+      for (const [key, text] of texts) {
+        if (!merged.has(key)) merged.set(key, text);
+      }
+    }
+    return merged;
+  }
+}
 
 /** A title resolver plus a live toggle (re-read on every call). */
 export interface TitleSource {

@@ -1,9 +1,10 @@
 import * as vscode from 'vscode';
+import * as fs from 'fs';
 import * as path from 'path';
 
 import { AgentTracesRepository } from './data/AgentTracesRepository.js';
 import { CompositeSpanRepository } from './data/CompositeSpanRepository.js';
-import { CompositeTitleResolver } from './data/CompositeTitleResolver.js';
+import { CompositeTitleResolver, CompositeTurnTextProvider } from './data/CompositeTitleResolver.js';
 import { HarnessSessionRepository } from './data/HarnessSessionRepository.js';
 import { DebugLogsRepository } from './data/DebugLogsRepository.js';
 import { StateRepository } from './data/StateRepository.js';
@@ -18,7 +19,7 @@ import { StatusBarController } from './presentation/StatusBarController.js';
 import { SidebarWebviewProvider } from './presentation/SidebarWebviewProvider.js';
 import { DashboardPanel } from './presentation/DashboardPanel.js';
 import { VsCodeNotifier } from './presentation/VsCodeNotifier.js';
-import { getPollingInterval, getBudgetThresholds, getPricingOverrides, getCostDataSource, getHistoryEnabled, getHistoryRetentionDays, getHistoryScrapeInterval, isOtelDbSpanExporterEnabled, OTEL_DB_SPAN_EXPORTER_SETTING, isAgentHostEnabled } from './config.js';
+import { getPollingInterval, getBudgetThresholds, getPricingOverrides, getCostDataSource, getHistoryEnabled, getHistoryRetentionDays, getHistoryScrapeInterval, isAgentHostEnabled, getMissingOtelSettings, AGENT_HOST_OTEL_DB_SPAN_EXPORTER_SETTING } from './config.js';
 import { createLogger } from './logger.js';
 
 let _trackingService: CostTrackingService | null = null;
@@ -49,6 +50,10 @@ export function activate(context: vscode.ExtensionContext): void {
     { resolver: stateRepo, enabled: () => true },
     { resolver: harnessSessions, enabled: isAgentHostEnabled },
   ]);
+  const turnTexts = new CompositeTurnTextProvider([
+    { provider: stateRepo, enabled: () => true },
+    { provider: harnessSessions, enabled: isAgentHostEnabled },
+  ]);
 
   // --- Domain Layer ---
   const pricingEngine = new PricingEngine(getPricingOverrides());
@@ -65,7 +70,7 @@ export function activate(context: vscode.ExtensionContext): void {
     getCostDataSource,
     spanRepo, // Trace repositories also provide per-turn labels
     spanRepo, // ...and tool/function call spans
-    stateRepo, // ...and full per-turn prompt/response text (session-store.db)
+    turnTexts, // ...and full per-turn prompt/response text (session-store.db, harness events.jsonl)
     // Per-call assistant text. Independent of `costDataSource` — this is display
     // text, not cost data, so the agent-traces-only setting must not suppress it.
     debugLogsRepo,
@@ -149,9 +154,9 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   // --- OpenTelemetry prerequisite check ---
-  // `agent-traces.db` is only written when Copilot Chat's OTel DB span exporter
-  // is enabled. Without it there is no data source, so prompt the user once.
-  void ensureOtelDbSpanExporterEnabled();
+  // The trace DBs are only written when Copilot's OTel DB span exporters are
+  // enabled. Without them there is no data source, so prompt the user once.
+  void ensureOtelDbSpanExporterEnabled(userDir);
 
   // --- Configuration change listener ---
   context.subscriptions.push(
@@ -189,17 +194,21 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 /**
- * On activation, verify the Copilot Chat OTel DB span exporter is enabled. If
- * not, surface a notification linking to the setting so the user can turn it on.
+ * Prompt for any trace exporter that is off: Copilot Chat's always, the Agent
+ * Host's only once the harness has been used (its registry exists), so Chat-only
+ * users are not nagged about a feature they do not use.
  */
-async function ensureOtelDbSpanExporterEnabled(): Promise<void> {
-  if (isOtelDbSpanExporterEnabled()) return;
+async function ensureOtelDbSpanExporterEnabled(userDir: string): Promise<void> {
+  const harnessUsed = fs.existsSync(path.join(userDir, 'globalStorage', 'agent-host.db'));
+  const missing = getMissingOtelSettings(isAgentHostEnabled() && harnessUsed);
+  if (missing.length === 0) return;
 
   const enable = 'Enable';
   const openSetting = 'Open Setting';
+  const settings = missing.map(s => `"${s}"`).join(' and ');
   const choice = await vscode.window.showWarningMessage(
     'Copilot Live Cost & Token Tracker needs OpenTelemetry tracing to read token usage. ' +
-      `Enable the setting "${OTEL_DB_SPAN_EXPORTER_SETTING}" so Copilot Chat writes agent-traces.db.`,
+      `Enable ${settings} so Copilot writes its trace database${missing.length > 1 ? 's' : ''}.`,
     enable,
     openSetting
   );
@@ -207,17 +216,25 @@ async function ensureOtelDbSpanExporterEnabled(): Promise<void> {
   if (choice === enable) {
     await enableOtelDbSpanExporter();
   } else if (choice === openSetting) {
-    void vscode.commands.executeCommand('workbench.action.openSettings', OTEL_DB_SPAN_EXPORTER_SETTING);
+    void vscode.commands.executeCommand('workbench.action.openSettings', missing[0]);
   }
 }
 
-/** Enable the OTel DB span exporter setting globally and confirm to the user. */
+/**
+ * Enable the trace exporters globally (the Agent Host's too while harness
+ * tracking is on) and confirm to the user.
+ */
 async function enableOtelDbSpanExporter(): Promise<void> {
-  await vscode.workspace
-    .getConfiguration()
-    .update(OTEL_DB_SPAN_EXPORTER_SETTING, true, vscode.ConfigurationTarget.Global);
+  const missing = getMissingOtelSettings(isAgentHostEnabled());
+  const config = vscode.workspace.getConfiguration();
+  for (const setting of missing) {
+    await config.update(setting, true, vscode.ConfigurationTarget.Global);
+  }
+  const harnessNote = missing.includes(AGENT_HOST_OTEL_DB_SPAN_EXPORTER_SETTING)
+    ? ' Restart VS Code so Copilot harness (Agents view) sessions are captured too.'
+    : '';
   void vscode.window.showInformationMessage(
-    'OpenTelemetry tracing enabled. Run a Copilot Chat session to start capturing token usage.'
+    'OpenTelemetry tracing enabled. Run a Copilot Chat session to start capturing token usage.' + harnessNote
   );
 }
 
