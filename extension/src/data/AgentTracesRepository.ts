@@ -35,10 +35,18 @@ interface IdColumns {
   traceId: string;
   /** Extra joins the id expressions need. */
   joins: string;
+  /** Extra selected columns (leading comma included). */
+  extraSelect: string;
 }
 
-const CHAT_ID_COLUMNS: IdColumns = { sessionId: 's.chat_session_id', traceId: 's.trace_id', joins: '' };
-const HARNESS_ID_COLUMNS: IdColumns = { sessionId: SESSION_ID_SQL, traceId: INTERACTION_TRACE_ID_SQL, joins: INTERACTION_JOIN_SQL };
+const CHAT_ID_COLUMNS: IdColumns = { sessionId: 's.chat_session_id', traceId: 's.trace_id', joins: '', extraSelect: '' };
+const HARNESS_ID_COLUMNS: IdColumns = {
+  sessionId: SESSION_ID_SQL,
+  traceId: INTERACTION_TRACE_ID_SQL,
+  joins: INTERACTION_JOIN_SQL,
+  // Marks spans already keyed by interaction; the rest are keyed by time.
+  extraSelect: ',\n    ia.value AS interactionId',
+};
 
 /** SELECT clause that aliases snake_case DB columns to camelCase Span fields. */
 function spanSelectSql(ids: IdColumns): string {
@@ -65,7 +73,7 @@ function spanSelectSql(ids: IdColumns): string {
     s.status_code AS statusCode,
     s.status_message AS statusMessage,
     s.tool_name AS toolName,
-    CAST(mpt.value AS INTEGER) AS maxPromptTokens
+    CAST(mpt.value AS INTEGER) AS maxPromptTokens${ids.extraSelect}
   FROM spans s
   LEFT JOIN span_attributes a
     ON a.span_id = s.span_id
@@ -147,10 +155,14 @@ export interface InteractionStart {
 }
 
 interface Interactable {
+  spanId: string;
   traceId: string;
   conversationId: string | null;
   startTimeMs: number;
 }
+
+/** A row as read, possibly carrying its own interaction id (harness chat spans). */
+type MaybeKeyed<T> = T & { interactionId?: string | null };
 
 /** Keeps `IN (...)` lists well under SQLite's bound-parameter limit. */
 const SQL_PARAM_CHUNK = 500;
@@ -220,13 +232,15 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
   }
 
   /**
-   * Re-key harness tool spans to the user prompt they ran under, matching the
-   * model spans. Tool spans carry no interaction id, but a session's prompts run
-   * one after another, so a tool belongs to the latest prompt started before it.
+   * Key harness spans by the user prompt they ran under. Model calls normally
+   * carry `github.copilot.interaction_id`; tool calls and compaction calls do
+   * not. A session's prompts run one after another, so those belong to the
+   * latest prompt started at or before them.
    */
-  private async keyToolsByInteraction<T extends Interactable>(db: Database, rows: T[]): Promise<T[]> {
-    if (this.source !== 'harness' || rows.length === 0) return rows;
-    const conversations = [...new Set(rows.map(r => r.conversationId).filter((c): c is string => !!c))];
+  private async keyByInteraction<T extends Interactable>(db: Database, rows: MaybeKeyed<T>[]): Promise<T[]> {
+    if (this.source !== 'harness') return rows;
+    const unkeyed = rows.filter(r => !r.interactionId);
+    const conversations = [...new Set(unkeyed.map(r => r.conversationId).filter((c): c is string => !!c))];
     const starts: InteractionStart[] = [];
     for (let i = 0; i < conversations.length; i += SQL_PARAM_CHUNK) {
       const chunk = conversations.slice(i, i + SQL_PARAM_CHUNK);
@@ -239,7 +253,11 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
         GROUP BY s.conversation_id, ia.value
       `, chunk));
     }
-    return assignInteractions(rows, starts);
+    const rekeyed = new Map(assignInteractions(unkeyed, starts).map(r => [r.spanId, r]));
+    return rows.map(row => {
+      const { interactionId: _interactionId, ...span } = rekeyed.get(row.spanId) ?? row;
+      return span as unknown as T;
+    });
   }
 
   private async getDb(): Promise<Database> {
@@ -277,8 +295,8 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
         )
       ORDER BY s.start_time_ms ASC
     `;
-    const rows = await db.all<Span>(sql, [sessionId, sessionId, sessionId, sessionId]);
-    return rows.map(normalizeTimestamps).filter(shouldIncludeChatSpan).map(s => this.tag(s));
+    const rows = await db.all<MaybeKeyed<Span>>(sql, [sessionId, sessionId, sessionId, sessionId]);
+    return (await this.keyByInteraction(db, rows)).map(normalizeTimestamps).filter(shouldIncludeChatSpan).map(s => this.tag(s));
   }
 
   /**
@@ -300,7 +318,7 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
       ORDER BY s.start_time_ms ASC
     `;
     const rows = await db.all<Span>(sql, [sessionId, sessionId, sessionId, sessionId]);
-    return (await this.keyToolsByInteraction(db, rows)).map(normalizeTimestamps).map(s => this.tag(s));
+    return (await this.keyByInteraction(db, rows)).map(normalizeTimestamps).map(s => this.tag(s));
   }
 
   /**
@@ -329,7 +347,7 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
     // Wide lower bound so microsecond-based DBs still match; normalized below.
     const rawBound = Math.min(timestampMs, Math.floor(timestampMs / 1000));
     const rows = await db.all<ToolCallSpan>(sql, [rawBound]);
-    return (await this.keyToolsByInteraction(db, rows)).map(normalizeToolSpan).filter(t => t.startTimeMs >= timestampMs);
+    return (await this.keyByInteraction(db, rows)).map(normalizeToolSpan).filter(t => t.startTimeMs >= timestampMs);
   }
 
   /**
@@ -372,8 +390,8 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
     // Query with a wide lower bound so we still match rows even if the DB
     // stores microseconds. Normalization happens in JS below.
     const rawBound = Math.min(timestampMs, Math.floor(timestampMs / 1000));
-    const rows = await db.all<Span>(sql, [rawBound]);
-    const normalized = rows.map(normalizeTimestamps).filter(shouldIncludeChatSpan).map(s => this.tag(s));
+    const rows = await db.all<MaybeKeyed<Span>>(sql, [rawBound]);
+    const normalized = (await this.keyByInteraction(db, rows)).map(normalizeTimestamps).filter(shouldIncludeChatSpan).map(s => this.tag(s));
     // Final filter in ms-space after normalization.
     return normalized.filter(s => s.startTimeMs >= timestampMs);
   }

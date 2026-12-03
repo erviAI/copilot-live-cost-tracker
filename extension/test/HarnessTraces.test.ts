@@ -48,14 +48,16 @@ function writeHarnessTraces(rows: (db: BetterSqlite3.Database) => void): void {
   db.close();
 }
 
-function insertChat(db: BetterSqlite3.Database, spanId: string, conversationId: string, startMs: number, interactionId = 'interaction-1'): void {
+function insertChat(db: BetterSqlite3.Database, spanId: string, conversationId: string, startMs: number, interactionId: string | null = 'interaction-1'): void {
   db.prepare(`INSERT INTO spans (span_id, trace_id, operation_name, conversation_id, chat_session_id,
       request_model, response_model, input_tokens, output_tokens, cached_tokens, reasoning_tokens,
       start_time_ms, end_time_ms, status_code, status_message)
     VALUES (?, 'trace-1', 'chat', ?, NULL, 'claude-opus-5.5', 'claude-opus-5-5', 10000, 500, 4000, 0, ?, ?, 0, '')`)
     .run(spanId, conversationId, startMs, startMs + 1000);
   db.prepare(`INSERT INTO span_attributes VALUES (?, 'gen_ai.usage.cache_write.input_tokens', '3000')`).run(spanId);
-  db.prepare(`INSERT INTO span_attributes VALUES (?, 'github.copilot.interaction_id', ?)`).run(spanId, interactionId);
+  if (interactionId) {
+    db.prepare(`INSERT INTO span_attributes VALUES (?, 'github.copilot.interaction_id', ?)`).run(spanId, interactionId);
+  }
 }
 
 function insertTool(db: BetterSqlite3.Database, spanId: string, conversationId: string, startMs: number): void {
@@ -100,6 +102,8 @@ describe('AgentTracesRepository.forAgentHost', () => {
       insertTool(db, 'tool-1', 'sdk-session', t + 2000);
       insertChat(db, 'chat-2', 'sdk-session', t + 10_000, 'prompt-b');
       insertTool(db, 'tool-2', 'sdk-session', t + 12_000);
+      // Compaction calls carry no interaction id; they belong to the running prompt.
+      insertChat(db, 'compaction', 'sdk-session', t + 14_000, null);
     });
     const home = path.join(root, 'copilot');
     const events = path.join(home, 'session-state', 'sdk-session', 'events.jsonl');
@@ -126,10 +130,11 @@ describe('AgentTracesRepository.forAgentHost', () => {
     })));
     const detail = aggregator.aggregateSessionDetail('sdk-session', spans, labels, tools, texts);
 
-    expect(detail.turns.map(turn => [turn.traceId, turn.label, turn.toolCallCount, turn.promptText, turn.responseText])).toEqual([
-      ['prompt-a', 'Fix the build', 1, 'Fix the build', 'Build fixed.'],
-      ['prompt-b', 'Now add tests', 1, 'Now   add tests', null],
+    expect(detail.turns.map(turn => [turn.traceId, turn.label, turn.llmCalls, turn.toolCallCount, turn.promptText, turn.responseText])).toEqual([
+      ['prompt-a', 'Fix the build', 1, 1, 'Fix the build', 'Build fixed.'],
+      ['prompt-b', 'Now add tests', 2, 1, 'Now   add tests', null],
     ]);
+    expect(spans.some(s => 'interactionId' in s)).toBe(false);
     expect(detail.turns.every(turn => turn.totalCost > 0)).toBe(true);
   });
 

@@ -102,6 +102,8 @@ Switch between the **Activity**, **Cost**, and **Models** tabs, and use the **7 
 
 To drill down, expand a session to see its individual prompts, then open a prompt to inspect its model calls, tool calls (arguments, results, errors), and subagent activity — each with its own token and cost contribution.
 
+Each session is badged with where it ran: **local** for built-in Copilot Chat (the VS Code chat panel) or **harness** for [Copilot harness sessions](#copilot-harness-sessions) from the Agents view.
+
 Per-model rows may carry a small badge:
 
 - **estimated** — the model wasn't in the built-in pricing table, so its rate was inferred from a related model family. The cost is approximate.
@@ -176,7 +178,7 @@ hardcoded):
 Sessions run through the Copilot harness (VS Code's **Agents** view / Agent Host)
 are recorded separately from built-in Copilot Chat. They are merged into the
 same totals, status bar, budgets, and session lists, tagged with a **harness**
-badge. To capture them, enable VS Code's Agent Host trace exporter:
+badge (built-in Chat sessions show **local**). To capture them, enable VS Code's Agent Host trace exporter:
 
 ```jsonc
 "chat.agentHost.otel.dbSpanExporter.enabled": true
