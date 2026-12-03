@@ -4,7 +4,7 @@
 
 Copilot bills by tokens and credits, but VS Code never shows you *where* it goes. This extension does: a real-time gauge in your status bar, a multi-tab dashboard that breaks spend down by model, by prompt, and by token type, and budget alerts before you blow past your limit. Every figure is computed **100% locally** — no account login, no telemetry, no data ever leaves your machine.
 
-![VS Code](https://img.shields.io/badge/VS%20Code-1.125+-blue) ![License](https://img.shields.io/badge/license-MIT-green) [![CI](https://github.com/erviAI/copilot-live-cost-tracker/actions/workflows/ci.yml/badge.svg)](https://github.com/erviAI/copilot-live-cost-tracker/actions/workflows/ci.yml)
+![VS Code](https://img.shields.io/badge/VS%20Code-1.146+-blue) ![License](https://img.shields.io/badge/license-MIT-green) [![CI](https://github.com/erviAI/copilot-live-cost-tracker/actions/workflows/ci.yml/badge.svg)](https://github.com/erviAI/copilot-live-cost-tracker/actions/workflows/ci.yml)
 
 ## Why you'll want it
 
@@ -68,7 +68,7 @@ A live dashboard in the Activity Bar sidebar (plus a full-window panel), refresh
 
 ## Requirements
 
-- **VS Code 1.125 or later** — including Insiders, VSCodium, and portable installs
+- **VS Code 1.146 or later** — including Insiders, VSCodium, and portable installs
 - GitHub Copilot Chat extension installed (this is where the usage data comes from)
 - **Node.js 24 on your PATH** — the extension reads `agent-traces.db` through a background worker that runs your host's **system Node.js**, *not* the runtime bundled with VS Code. Node 24 (the version the native SQLite binding is built for) must be installed and on `PATH`.
 - **OpenTelemetry tracing enabled** in Copilot Chat (`github.copilot.chat.otel.dbSpanExporter.enabled`) — this is what populates the data source. Run **Copilot Live Cost & Token Tracker: Enable OpenTelemetry Tracing**, or accept the prompt the extension shows on first run. The same command also enables Copilot harness tracing (`chat.agentHost.otel.dbSpanExporter.enabled`) while `agentHost.enabled` is on.
