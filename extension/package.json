@@ -255,7 +255,7 @@
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^24",
     "@types/vscode": "~1.146.0",
-    "@vitest/coverage-v8": "^5.1.1",
+    "@vitest/coverage-v8": "^5.1.2",
     "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
     "eslint": "^10.15.0",
