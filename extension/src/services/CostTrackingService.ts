@@ -34,6 +34,8 @@ export class CostTrackingService implements vscode.Disposable {
   private getHistoryRetentionDays: () => number = () => 90;
   private lastTitleScanMs = 0;
   private paintedOnce = false;
+  /** In-flight session detail loads, keyed by response mode + session id. */
+  private readonly detailLoads = new Map<string, Promise<SessionDetailData | null>>();
 
   constructor(
     private readonly spanRepo: ISpanRepository,
@@ -187,8 +189,22 @@ export class CostTrackingService implements vscode.Disposable {
    * Get detailed breakdown for a specific session (lazy-loaded on expand).
    * `includeResponses` additionally reads per-call assistant text from the debug
    * log — only worth it when a detail modal is actually open.
+   *
+   * Open modals re-request detail every second; a large session can take longer
+   * than that to build, so concurrent requests for the same session share one
+   * load instead of queueing up on the single SQLite worker until they time out.
    */
-  async getSessionDetail(sessionId: string, includeResponses = false): Promise<SessionDetailData | null> {
+  getSessionDetail(sessionId: string, includeResponses = false): Promise<SessionDetailData | null> {
+    const key = `${includeResponses ? 'r' : 'n'}:${sessionId}`;
+    const inFlight = this.detailLoads.get(key);
+    if (inFlight) return inFlight;
+    const load = this.loadSessionDetail(sessionId, includeResponses)
+      .finally(() => this.detailLoads.delete(key));
+    this.detailLoads.set(key, load);
+    return load;
+  }
+
+  private async loadSessionDetail(sessionId: string, includeResponses: boolean): Promise<SessionDetailData | null> {
     let spans: Span[] = [];
     try {
       spans = await this.spanRepo.getSpansForSession(sessionId);
