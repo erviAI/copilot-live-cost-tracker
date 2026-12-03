@@ -404,6 +404,7 @@ export class Aggregator {
         byTool: toolSpansBySession && toolCosts
           ? toolUsageFromSpans(toolSpansBySession.get(sessionId) ?? [], toolCosts)
           : undefined,
+        ...(sessionSpans.some(s => s.source === 'harness') ? { source: 'harness' as const } : {}),
       });
     }
 
@@ -441,7 +442,7 @@ export class Aggregator {
     return unbound;
   }
 
-  aggregateSessionDetail(sessionId: string, spans: Span[], turnLabels?: Map<string, string>, toolSpans?: Span[], turnTexts?: Map<number, TurnText>, spanResponses?: Map<string, string>): SessionDetailData {
+  aggregateSessionDetail(sessionId: string, spans: Span[], turnLabels?: Map<string, string>, toolSpans?: Span[], turnTexts?: Map<number | string, TurnText>, spanResponses?: Map<string, string>): SessionDetailData {
     // --- Tool/function calls grouped by trace (turn) ---
     const toolCallsByTrace = new Map<string, ToolCall[]>();
     for (const s of toolSpans ?? []) {
@@ -568,8 +569,9 @@ export class Aggregator {
 
       // Resolve turn label from user prompt (keyed by traceId)
       const label = turnLabels?.get(traceId) ?? null;
-      // Resolve full prompt/response text (keyed by turnIndex) when available.
-      const text = turnTexts?.get(turnIndex);
+      // Resolve full prompt/response text, keyed by turnIndex or, for sources
+      // whose turns are traces (Copilot harness interactions), by traceId.
+      const text = turnTexts?.get(turnIndex) ?? turnTexts?.get(traceId);
       const origin = classifyTurnOrigin({ label, promptText: text?.userMessage });
 
       // Bind each tool/function call to the model call that requested it.

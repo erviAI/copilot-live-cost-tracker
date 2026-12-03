@@ -1,16 +1,59 @@
 import * as path from 'path';
 import type { ISpanRepository, ITurnLabelProvider, IToolCallProvider, ICompactionSummaryProvider } from './interfaces.js';
-import type { Span, ToolCallSpan } from '../domain/models.js';
+import type { Span, SpanSource, ToolCallSpan } from '../domain/models.js';
 import { extractAssistantText } from './assistantText.js';
 import { openDatabase, type Database } from './sqlite.js';
 
 const AGENT_TRACES_RELATIVE = 'globalStorage/github.copilot-chat/agent-traces.db';
 
-/** Shared SELECT clause that aliases snake_case DB columns to camelCase Span fields */
-const SPAN_SELECT_SQL = `
+/**
+ * Agent Host (Copilot harness) trace DB, relative to VS Code's user-data root
+ * (the parent of `User`). Written when `chat.agentHost.otel.dbSpanExporter.enabled` is on.
+ */
+const AGENT_HOST_TRACES_RELATIVE = 'agent-host/otel/agent-host-traces.db';
+
+/**
+ * Session id expression. The Agent Host leaves `chat_session_id` empty and
+ * records the SDK session id as `conversation_id`, so it falls back to that.
+ */
+const SESSION_ID_SQL = 'COALESCE(s.chat_session_id, s.conversation_id)';
+
+/**
+ * One harness trace can cover a whole session, so the user prompt
+ * (`github.copilot.interaction_id`) is used as the turn key in its place.
+ */
+const INTERACTION_ID_KEY = 'github.copilot.interaction_id';
+const INTERACTION_TRACE_ID_SQL = 'COALESCE(ia.value, s.trace_id)';
+const INTERACTION_JOIN_SQL = `
+  LEFT JOIN span_attributes ia
+    ON ia.span_id = s.span_id
+    AND ia.key = '${INTERACTION_ID_KEY}'`;
+
+/** How a source maps columns onto session and turn (trace) ids. */
+interface IdColumns {
+  sessionId: string;
+  traceId: string;
+  /** Extra joins the id expressions need. */
+  joins: string;
+  /** Extra selected columns (leading comma included). */
+  extraSelect: string;
+}
+
+const CHAT_ID_COLUMNS: IdColumns = { sessionId: 's.chat_session_id', traceId: 's.trace_id', joins: '', extraSelect: '' };
+const HARNESS_ID_COLUMNS: IdColumns = {
+  sessionId: SESSION_ID_SQL,
+  traceId: INTERACTION_TRACE_ID_SQL,
+  joins: INTERACTION_JOIN_SQL,
+  // Marks spans already keyed by interaction; the rest are keyed by time.
+  extraSelect: ',\n    ia.value AS interactionId',
+};
+
+/** SELECT clause that aliases snake_case DB columns to camelCase Span fields. */
+function spanSelectSql(ids: IdColumns): string {
+  return `
   SELECT
     s.span_id AS spanId,
-    s.trace_id AS traceId,
+    ${ids.traceId} AS traceId,
     s.parent_span_id AS parentSpanId,
     s.operation_name AS operationName,
     s.agent_name AS agentName,
@@ -19,26 +62,30 @@ const SPAN_SELECT_SQL = `
     s.input_tokens AS inputTokens,
     s.output_tokens AS outputTokens,
     s.cached_tokens AS cachedTokens,
-    CAST(a.value AS INTEGER) AS cacheWriteTokens,
+    CAST(COALESCE(a.value, aw.value) AS INTEGER) AS cacheWriteTokens,
     COALESCE(s.reasoning_tokens, 0) AS reasoningTokens,
     s.start_time_ms AS startTimeMs,
     s.end_time_ms AS endTimeMs,
     s.ttft_ms AS ttftMs,
-    s.chat_session_id AS chatSessionId,
+    ${ids.sessionId} AS chatSessionId,
     s.conversation_id AS conversationId,
     s.turn_index AS turnIndex,
     s.status_code AS statusCode,
     s.status_message AS statusMessage,
     s.tool_name AS toolName,
-    CAST(mpt.value AS INTEGER) AS maxPromptTokens
+    CAST(mpt.value AS INTEGER) AS maxPromptTokens${ids.extraSelect}
   FROM spans s
   LEFT JOIN span_attributes a
     ON a.span_id = s.span_id
     AND a.key = 'gen_ai.usage.cache_creation.input_tokens'
+  LEFT JOIN span_attributes aw
+    ON aw.span_id = s.span_id
+    AND aw.key = 'gen_ai.usage.cache_write.input_tokens'
   LEFT JOIN span_attributes mpt
     ON mpt.span_id = s.span_id
-    AND mpt.key = 'copilot_chat.request.max_prompt_tokens'
+    AND mpt.key = 'copilot_chat.request.max_prompt_tokens'${ids.joins}
 `;
+}
 
 /** Max characters of tool result kept to bound the webview payload. */
 const MAX_TOOL_RESULT_CHARS = 4000;
@@ -55,7 +102,8 @@ const MAX_COMPACTION_SUMMARY_CHARS = 100_000;
  * SELECT for tool/function (execute_tool) spans. Extends the base span columns
  * with the captured call arguments and (capped) result from span_attributes.
  */
-const TOOL_SPAN_SELECT_SQL = `
+function toolSpanSelectSql(sessionIdSql: string): string {
+  return `
   SELECT
     s.span_id AS spanId,
     s.trace_id AS traceId,
@@ -72,7 +120,7 @@ const TOOL_SPAN_SELECT_SQL = `
     s.start_time_ms AS startTimeMs,
     s.end_time_ms AS endTimeMs,
     s.ttft_ms AS ttftMs,
-    s.chat_session_id AS chatSessionId,
+    ${sessionIdSql} AS chatSessionId,
     s.conversation_id AS conversationId,
     s.turn_index AS turnIndex,
     s.status_code AS statusCode,
@@ -89,6 +137,60 @@ const TOOL_SPAN_SELECT_SQL = `
     ON res.span_id = s.span_id
     AND res.key = 'gen_ai.tool.call.result'
 `;
+}
+
+/** Options for reading a trace DB other than the built-in Copilot Chat one. */
+export interface AgentTracesRepositoryOptions {
+  /** Absolute DB path; defaults to the built-in Copilot Chat `agent-traces.db`. */
+  dbPath?: string;
+  /** Tag applied to every span read; omitted for built-in Copilot Chat. */
+  source?: SpanSource;
+}
+
+/** First model call of a user prompt (interaction) in a harness session. */
+export interface InteractionStart {
+  conversationId: string;
+  interactionId: string;
+  startTimeMs: number;
+}
+
+interface Interactable {
+  spanId: string;
+  traceId: string;
+  conversationId: string | null;
+  startTimeMs: number;
+}
+
+/** A row as read, possibly carrying its own interaction id (harness chat spans). */
+type MaybeKeyed<T> = T & { interactionId?: string | null };
+
+/** Keeps `IN (...)` lists well under SQLite's bound-parameter limit. */
+const SQL_PARAM_CHUNK = 500;
+
+/**
+ * Set each span's traceId to the latest interaction of its conversation that
+ * started at or before it. Spans before any interaction keep their trace id.
+ */
+export function assignInteractions<T extends Interactable>(spans: T[], starts: InteractionStart[]): T[] {
+  const byConversation = new Map<string, InteractionStart[]>();
+  for (const start of starts) {
+    const list = byConversation.get(start.conversationId) ?? [];
+    list.push(start);
+    byConversation.set(start.conversationId, list);
+  }
+  for (const list of byConversation.values()) list.sort((a, b) => a.startTimeMs - b.startTimeMs);
+
+  return spans.map(span => {
+    const list = span.conversationId ? byConversation.get(span.conversationId) : undefined;
+    if (!list) return span;
+    let match: InteractionStart | null = null;
+    for (const start of list) {
+      if (start.startTimeMs > span.startTimeMs) break;
+      match = start;
+    }
+    return match ? { ...span, traceId: match.interactionId } : span;
+  });
+}
 
 /**
  * Reads token/span data from agent-traces.db (OpenTelemetry format).
@@ -97,14 +199,65 @@ const TOOL_SPAN_SELECT_SQL = `
 export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvider, IToolCallProvider, ICompactionSummaryProvider {
   private db: Database | null = null;
   private readonly dbPath: string;
+  private readonly source: SpanSource | undefined;
+  private readonly ids: IdColumns;
+  private readonly spanSelect: string;
+  private readonly toolSpanSelect: string;
 
   /**
    * @param userDir Absolute path to VS Code's `User` directory
    *   (e.g. `%APPDATA%/Code/User`). Passing the resolved directory rather than
    *   assuming the `Code` product folder keeps Insiders/VSCodium working.
    */
-  constructor(userDir: string) {
-    this.dbPath = path.join(userDir, AGENT_TRACES_RELATIVE);
+  constructor(userDir: string, options: AgentTracesRepositoryOptions = {}) {
+    this.dbPath = options.dbPath ?? path.join(userDir, AGENT_TRACES_RELATIVE);
+    this.source = options.source;
+    // Built-in Chat spans without a chat_session_id are background/inline
+    // completions and must stay unattributed; only the harness falls back.
+    this.ids = this.source === 'harness' ? HARNESS_ID_COLUMNS : CHAT_ID_COLUMNS;
+    this.spanSelect = spanSelectSql(this.ids);
+    this.toolSpanSelect = toolSpanSelectSql(this.ids.sessionId);
+  }
+
+  /** Repository for the Copilot harness (VS Code Agent Host) trace DB. */
+  static forAgentHost(userDir: string): AgentTracesRepository {
+    return new AgentTracesRepository(userDir, {
+      dbPath: path.join(path.dirname(userDir), AGENT_HOST_TRACES_RELATIVE),
+      source: 'harness',
+    });
+  }
+
+  private tag(row: Span): Span {
+    return this.source ? { ...row, source: this.source } : row;
+  }
+
+  /**
+   * Key harness spans by the user prompt they ran under. Model calls normally
+   * carry `github.copilot.interaction_id`; tool calls and compaction calls do
+   * not. A session's prompts run one after another, so those belong to the
+   * latest prompt started at or before them.
+   */
+  private async keyByInteraction<T extends Interactable>(db: Database, rows: MaybeKeyed<T>[]): Promise<T[]> {
+    if (this.source !== 'harness') return rows;
+    const unkeyed = rows.filter(r => !r.interactionId);
+    const conversations = [...new Set(unkeyed.map(r => r.conversationId).filter((c): c is string => !!c))];
+    const starts: InteractionStart[] = [];
+    for (let i = 0; i < conversations.length; i += SQL_PARAM_CHUNK) {
+      const chunk = conversations.slice(i, i + SQL_PARAM_CHUNK);
+      starts.push(...await db.all<InteractionStart>(`
+        SELECT s.conversation_id AS conversationId, ia.value AS interactionId, MIN(s.start_time_ms) AS startTimeMs
+        FROM spans s
+        JOIN span_attributes ia ON ia.span_id = s.span_id AND ia.key = '${INTERACTION_ID_KEY}'
+        WHERE s.operation_name = 'chat'
+          AND s.conversation_id IN (${chunk.map(() => '?').join(',')})
+        GROUP BY s.conversation_id, ia.value
+      `, chunk));
+    }
+    const rekeyed = new Map(assignInteractions(unkeyed, starts).map(r => [r.spanId, r]));
+    return rows.map(row => {
+      const { interactionId: _interactionId, ...span } = rekeyed.get(row.spanId) ?? row;
+      return span as unknown as T;
+    });
   }
 
   private async getDb(): Promise<Database> {
@@ -127,7 +280,7 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
     const db = await this.getDb();
     // Also include subagent spans that share a trace_id with the session's spans
     // but have a tool-call ID (toolu_/call_) as their chat_session_id.
-    const sql = SPAN_SELECT_SQL + `
+    const sql = this.spanSelect + `
       WHERE s.operation_name = 'chat'
         AND (
           s.chat_session_id = ? OR s.conversation_id = ?
@@ -142,8 +295,8 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
         )
       ORDER BY s.start_time_ms ASC
     `;
-    const rows = await db.all<Span>(sql, [sessionId, sessionId, sessionId, sessionId]);
-    return rows.map(normalizeTimestamps).filter(shouldIncludeChatSpan);
+    const rows = await db.all<MaybeKeyed<Span>>(sql, [sessionId, sessionId, sessionId, sessionId]);
+    return (await this.keyByInteraction(db, rows)).map(normalizeTimestamps).filter(shouldIncludeChatSpan).map(s => this.tag(s));
   }
 
   /**
@@ -152,7 +305,7 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
    */
   async getToolSpansForSession(sessionId: string): Promise<Span[]> {
     const db = await this.getDb();
-    const sql = TOOL_SPAN_SELECT_SQL + `
+    const sql = this.toolSpanSelect + `
       WHERE s.operation_name = 'execute_tool'
         AND (
           s.chat_session_id = ? OR s.conversation_id = ?
@@ -165,7 +318,7 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
       ORDER BY s.start_time_ms ASC
     `;
     const rows = await db.all<Span>(sql, [sessionId, sessionId, sessionId, sessionId]);
-    return rows.map(normalizeTimestamps);
+    return (await this.keyByInteraction(db, rows)).map(normalizeTimestamps).map(s => this.tag(s));
   }
 
   /**
@@ -180,7 +333,7 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
         s.trace_id AS traceId,
         s.parent_span_id AS parentSpanId,
         s.tool_name AS toolName,
-        s.chat_session_id AS chatSessionId,
+        ${this.ids.sessionId} AS chatSessionId,
         s.conversation_id AS conversationId,
         s.status_code AS statusCode,
         s.start_time_ms AS startTimeMs,
@@ -194,7 +347,7 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
     // Wide lower bound so microsecond-based DBs still match; normalized below.
     const rawBound = Math.min(timestampMs, Math.floor(timestampMs / 1000));
     const rows = await db.all<ToolCallSpan>(sql, [rawBound]);
-    return rows.map(normalizeToolSpan).filter(t => t.startTimeMs >= timestampMs);
+    return (await this.keyByInteraction(db, rows)).map(normalizeToolSpan).filter(t => t.startTimeMs >= timestampMs);
   }
 
   /**
@@ -229,7 +382,7 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
 
   async getSpansSince(timestampMs: number): Promise<Span[]> {
     const db = await this.getDb();
-    const sql = SPAN_SELECT_SQL + `
+    const sql = this.spanSelect + `
       WHERE s.operation_name = 'chat'
         AND s.start_time_ms >= ?
       ORDER BY s.start_time_ms ASC
@@ -237,8 +390,8 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
     // Query with a wide lower bound so we still match rows even if the DB
     // stores microseconds. Normalization happens in JS below.
     const rawBound = Math.min(timestampMs, Math.floor(timestampMs / 1000));
-    const rows = await db.all<Span>(sql, [rawBound]);
-    const normalized = rows.map(normalizeTimestamps).filter(shouldIncludeChatSpan);
+    const rows = await db.all<MaybeKeyed<Span>>(sql, [rawBound]);
+    const normalized = (await this.keyByInteraction(db, rows)).map(normalizeTimestamps).filter(shouldIncludeChatSpan).map(s => this.tag(s));
     // Final filter in ms-space after normalization.
     return normalized.filter(s => s.startTimeMs >= timestampMs);
   }

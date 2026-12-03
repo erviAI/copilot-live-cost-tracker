@@ -71,7 +71,7 @@ A live dashboard in the Activity Bar sidebar (plus a full-window panel), refresh
 - **VS Code 1.125 or later** — including Insiders, VSCodium, and portable installs
 - GitHub Copilot Chat extension installed (this is where the usage data comes from)
 - **Node.js 24 on your PATH** — the extension reads `agent-traces.db` through a background worker that runs your host's **system Node.js**, *not* the runtime bundled with VS Code. Node 24 (the version the native SQLite binding is built for) must be installed and on `PATH`.
-- **OpenTelemetry tracing enabled** in Copilot Chat (`github.copilot.chat.otel.dbSpanExporter.enabled`) — this is what populates the data source. Run **Copilot Live Cost & Token Tracker: Enable OpenTelemetry Tracing**, or accept the prompt the extension shows on first run.
+- **OpenTelemetry tracing enabled** in Copilot Chat (`github.copilot.chat.otel.dbSpanExporter.enabled`) — this is what populates the data source. Run **Copilot Live Cost & Token Tracker: Enable OpenTelemetry Tracing**, or accept the prompt the extension shows on first run. The same command also enables Copilot harness tracing (`chat.agentHost.otel.dbSpanExporter.enabled`) while `agentHost.enabled` is on.
 
 ## Installation
 
@@ -102,6 +102,8 @@ Switch between the **Activity**, **Cost**, and **Models** tabs, and use the **7 
 
 To drill down, expand a session to see its individual prompts, then open a prompt to inspect its model calls, tool calls (arguments, results, errors), and subagent activity — each with its own token and cost contribution.
 
+Each session is badged with where it ran: **local** for built-in Copilot Chat (the VS Code chat panel) or **harness** for [Copilot harness sessions](#copilot-harness-sessions) from the Agents view.
+
 Per-model rows may carry a small badge:
 
 - **estimated** — the model wasn't in the built-in pricing table, so its rate was inferred from a related model family. The cost is approximate.
@@ -115,7 +117,7 @@ Per-model rows may carry a small badge:
 | `Copilot Live Cost & Token Tracker: Reset Session Tracking` | Reset the current session counter and budget alerts |
 | `Copilot Live Cost & Token Tracker: Open Dashboard` | Open the full-window dashboard |
 | `Copilot Live Cost & Token Tracker: Open Settings` | Jump to extension settings |
-| `Copilot Live Cost & Token Tracker: Enable OpenTelemetry Tracing` | Turn on the Copilot setting that populates the data source |
+| `Copilot Live Cost & Token Tracker: Enable OpenTelemetry Tracing` | Turn on the Copilot settings that populate the data sources (Chat, and the Copilot harness while `agentHost.enabled` is on) |
 
 ### Configuration
 
@@ -133,6 +135,7 @@ All settings are under `copilotLiveCostTracker.*` in VS Code Settings:
 | `budget.notifications.enabled` | `false` | Show popup notifications when a threshold is crossed. Off by default — status bar and dashboard indicators still change color either way |
 | `pricingOverrides` | `{}` | Custom model pricing (per 1M tokens) — see example below |
 | `costDataSource` | `agent-traces-only` | Data source strategy: `agent-traces-only` (recommended) or `with-fallback` (use debug logs when `agent-traces.db` is unavailable; cache-write data is then missing) |
+| `agentHost.enabled` | `true` | Include Copilot harness sessions (VS Code Agents view) — see [Copilot harness sessions](#copilot-harness-sessions) |
 | `history.enabled` | `true` | Persist daily aggregates to disk |
 | `history.retentionDays` | `90` | Days to keep history files |
 | `history.scrapeInterval` | `30` | Poll cycles between history writes (30 cycles ≈ 5 min at the default 10s polling) |
@@ -165,9 +168,36 @@ hardcoded):
 | Source | Data | Notes |
 |--------|------|-------|
 | `agent-traces.db` | Token counts, model, timing, cache read/write | Primary source (recommended) |
+| `agent-host-traces.db` | Same, for Copilot harness sessions | See [Copilot harness sessions](#copilot-harness-sessions) |
 | Debug logs (`main.jsonl`) | Token counts, model, timing | Fallback; no cache-write data |
 | `session-store.db` | Session metadata | Names, timestamps, branches |
 | `state.vscdb` | Chat session titles | User-visible conversation names |
+
+### Copilot harness sessions
+
+Sessions run through the Copilot harness (VS Code's **Agents** view / Agent Host)
+are recorded separately from built-in Copilot Chat. They are merged into the
+same totals, status bar, budgets, and session lists, tagged with a **harness**
+badge (built-in Chat sessions show **local**). To capture them, enable VS Code's Agent Host trace exporter:
+
+```jsonc
+"chat.agentHost.otel.dbSpanExporter.enabled": true
+```
+
+**Enable OpenTelemetry Tracing** sets it for you, and once you have used the
+Agents view the extension prompts if it is off. Restart VS Code so the Agent
+Host picks the setting up. The extension then reads:
+
+| File | Data |
+|------|------|
+| `<VS Code user data>/agent-host/otel/agent-host-traces.db` (e.g. `%APPDATA%\Code\agent-host\otel\`) | Model calls, tokens, cache read/write, tool calls |
+| `~/.copilot/session-store.db` (or `$COPILOT_HOME`) | Session titles and repository |
+| `~/.copilot/session-state/<session-id>/events.jsonl` | Prompt and response text for each per-prompt row |
+
+Set `copilotLiveCostTracker.agentHost.enabled` to `false` to exclude them.
+A harness session's cost is broken down per prompt: model calls are grouped by
+the prompt (interaction) that triggered them, and tool calls by the prompt
+running when they started.
 
 ## Known Limitations
 
