@@ -5,6 +5,24 @@ import { isSubagentSessionId } from './sessionIds.js';
 import { autoTurnLabel, classifyTurnOrigin } from './turnOrigin.js';
 import { attributeToolCosts, bindToolsToModelCalls, groupToolSpansBySession, toolUsageFromCalls, toolUsageFromSpans } from './toolUsage.js';
 
+/** GitHub bills one AI credit at one US cent; spans report credits in nano-AIU. */
+const USD_PER_NANO_AIU = 0.01 / 1e9;
+
+/**
+ * Duration to use for a call's output-tokens-per-second, or null when the rate
+ * can't be stated exactly. Tool execution isn't nested under model calls, so a
+ * tool running during the call (e.g. a long terminal command) could share its
+ * wall time; such calls, and calls without tool data to check, are excluded.
+ */
+function measurableDurationMs(span: Span, toolWindows: ReadonlyArray<readonly [number, number]> | undefined): number | null {
+  const ms = span.endTimeMs - span.startTimeMs;
+  if (!toolWindows || ms <= 0 || span.outputTokens <= 0) return null;
+  for (const [start, end] of toolWindows) {
+    if (start < span.endTimeMs && end > span.startTimeMs) return null;
+  }
+  return ms;
+}
+
 /**
  * Aggregator groups spans into time-bucketed and model-bucketed cost summaries.
  * Produces the DashboardData DTO consumed by the presentation layer.
@@ -154,6 +172,9 @@ export class Aggregator {
     // Workspace accumulator: workspace → { requests, sessionIds, cost }.
     const byWs = new Map<string, { requests: number; sessionIds: Set<string>; totalCost: number }>();
     const traceToSession = buildTraceToSessionMap(spans);
+    let reportedNanoAiu = 0;
+    let reportingCalls = 0;
+    let unreportedPricedCalls = 0;
 
     for (const span of spans) {
       const model = span.responseModel ?? span.requestModel ?? 'unknown';
@@ -187,6 +208,15 @@ export class Aggregator {
         existing.unpriced = true;
       }
       byModel.set(model, existing);
+
+      if (typeof span.reportedNanoAiu === 'number') {
+        reportedNanoAiu += span.reportedNanoAiu;
+        reportingCalls++;
+      } else if ((cost?.totalCost ?? 0) > 0) {
+        // Free calls (e.g. next-edit suggestions) never carry credits; only a
+        // missing figure on a call we would bill makes the reported total partial.
+        unreportedPricedCalls++;
+      }
 
       if (isCompactionAgent(span)) {
         compaction.calls++;
@@ -265,6 +295,9 @@ export class Aggregator {
       byModel: modelCosts.sort((a, b) => b.totalCost - a.totalCost),
       byWorkspace: workspaceCosts,
       compaction: compaction.calls > 0 ? compaction : undefined,
+      ...(reportingCalls > 0 ? {
+        reported: { cost: reportedNanoAiu * USD_PER_NANO_AIU, partial: unreportedPricedCalls > 0 },
+      } : {}),
     };
   }
 
@@ -405,6 +438,7 @@ export class Aggregator {
           ? toolUsageFromSpans(toolSpansBySession.get(sessionId) ?? [], toolCosts)
           : undefined,
         ...(sessionSpans.some(s => s.source === 'harness') ? { source: 'harness' as const } : {}),
+        ...(period.reported ? { reported: period.reported } : {}),
       });
     }
 
@@ -443,6 +477,12 @@ export class Aggregator {
   }
 
   aggregateSessionDetail(sessionId: string, spans: Span[], turnLabels?: Map<string, string>, toolSpans?: Span[], turnTexts?: Map<number | string, TurnText>, spanResponses?: Map<string, string>): SessionDetailData {
+    const toolWindows = toolSpans?.map(s => [s.startTimeMs, s.endTimeMs] as const);
+    const rateOf = (s: Span): number | null => {
+      const ms = measurableDurationMs(s, toolWindows);
+      return ms === null ? null : Math.round((s.outputTokens * 1000) / ms);
+    };
+
     // --- Tool/function calls grouped by trace (turn) ---
     const toolCallsByTrace = new Map<string, ToolCall[]>();
     for (const s of toolSpans ?? []) {
@@ -522,6 +562,7 @@ export class Aggregator {
             cachedTokens: s.cachedTokens, cacheWriteTokens,
             reasoningTokens: s.reasoningTokens,
             totalCost: cost?.totalCost ?? 0, durationMs: s.endTimeMs - s.startTimeMs,
+            tokensPerSec: rateOf(s),
             startTimeMs: s.startTimeMs, operationName: s.operationName, toolName: s.toolName,
             responseText: spanResponses?.get(s.spanId) ?? null,
           };
@@ -543,6 +584,7 @@ export class Aggregator {
           totalCost: subPeriod.totalCost,
           durationMs: subDuration,
           spans: subSpanDetails,
+          ...(subPeriod.reported ? { reported: subPeriod.reported } : {}),
         });
       }
       // Sort children by start time
@@ -562,6 +604,7 @@ export class Aggregator {
           cachedTokens: s.cachedTokens, cacheWriteTokens,
           reasoningTokens: s.reasoningTokens,
           totalCost: cost?.totalCost ?? 0, durationMs: s.endTimeMs - s.startTimeMs,
+          tokensPerSec: rateOf(s),
           startTimeMs: s.startTimeMs, operationName: s.operationName, toolName: s.toolName,
           responseText: spanResponses?.get(s.spanId) ?? null,
         };
@@ -607,21 +650,29 @@ export class Aggregator {
         byTool: turnToolCalls.length > 0 ? toolUsageFromCalls([turnToolCalls]) : undefined,
         promptText: text?.userMessage ?? null,
         responseText: text?.assistantResponse ?? null,
+        ...(period.reported ? { reported: period.reported } : {}),
       });
     }
 
     // --- Per-model breakdown with rate ---
     const period = this.aggregatePeriod(spans);
     const modelDurations = new Map<string, number>();
+    const measured = new Map<string, { outputTokens: number; ms: number }>();
     for (const span of spans) {
       const model = span.responseModel ?? span.requestModel ?? 'unknown';
       modelDurations.set(model, (modelDurations.get(model) ?? 0) + (span.endTimeMs - span.startTimeMs));
+      const ms = measurableDurationMs(span, toolWindows);
+      if (ms === null) continue;
+      const m = measured.get(model) ?? { outputTokens: 0, ms: 0 };
+      m.outputTokens += span.outputTokens;
+      m.ms += ms;
+      measured.set(model, m);
     }
 
     const byModel: ModelDetailBreakdown[] = period.byModel.map(mc => {
       const totalDurMs = modelDurations.get(mc.model) ?? 0;
-      const totalDurSec = totalDurMs / 1000;
-      const rateTokensPerSec = totalDurSec > 0 ? Math.round(mc.outputTokens / totalDurSec) : 0;
+      const m = measured.get(mc.model);
+      const rateTokensPerSec = m && m.ms > 0 ? Math.round((m.outputTokens * 1000) / m.ms) : null;
       const cacheHitPct = mc.inputTokens > 0 ? Math.round(100 * mc.cachedTokens / mc.inputTokens) : 0;
       return {
         ...mc,
@@ -638,6 +689,7 @@ export class Aggregator {
       byTool: toolUsageFromCalls([...toolCallsByTrace.values()]),
       totalCost: period.totalCost,
       totalLlmCalls: period.modelTurns,
+      ...(period.reported ? { reported: period.reported } : {}),
     };
   }
 }

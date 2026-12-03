@@ -593,6 +593,74 @@ describe('Aggregator', () => {
     });
   });
 
+  describe('reported cost', () => {
+    it('sums Copilot-reported credits to USD', () => {
+      const result = aggregator.aggregatePeriod([
+        makeSpan({ spanId: 's1', reportedNanoAiu: 2_000_000_000 }),
+        makeSpan({ spanId: 's2', reportedNanoAiu: 500_000_000 }),
+      ]);
+      expect(result.reported?.cost).toBeCloseTo(0.025);
+      expect(result.reported?.partial).toBe(false);
+    });
+
+    it('marks the total partial when a priced call reported no credits', () => {
+      const result = aggregator.aggregatePeriod([
+        makeSpan({ spanId: 's1', reportedNanoAiu: 1_000_000_000 }),
+        makeSpan({ spanId: 's2' }),
+      ]);
+      expect(result.reported?.partial).toBe(true);
+    });
+
+    it('does not mark it partial for unpriced calls without credits', () => {
+      const result = aggregator.aggregatePeriod([
+        makeSpan({ spanId: 's1', reportedNanoAiu: 1_000_000_000 }),
+        makeSpan({ spanId: 's2', responseModel: 'unknown-model-xyz' }),
+      ]);
+      expect(result.reported?.partial).toBe(false);
+    });
+
+    it('omits reported when no call carries credits', () => {
+      expect(aggregator.aggregatePeriod([makeSpan()]).reported).toBeUndefined();
+    });
+  });
+
+  describe('aggregateSessionDetail tokens per second', () => {
+    const t0 = 7_000_000;
+    const chat = (id: string, model: string, start: number, ms: number, out: number) =>
+      makeSpan({ spanId: id, traceId: 'tr', parentSpanId: 'agent-1', responseModel: model, startTimeMs: start, endTimeMs: start + ms, outputTokens: out });
+
+    it('reports output tokens over call duration per call and per model', () => {
+      const detail = aggregator.aggregateSessionDetail('tr', [
+        chat('c1', 'claude-opus-4-5', t0, 2000, 200),
+        chat('c2', 'claude-opus-4-5', t0 + 3000, 1000, 400),
+      ], undefined, []);
+      expect(detail.turns[0].spans.map(s => s.tokensPerSec)).toEqual([100, 400]);
+      expect(detail.byModel[0].rateTokensPerSec).toBe(200);
+    });
+
+    it('excludes calls during which a tool ran', () => {
+      const tool = makeSpan({ spanId: 't1', traceId: 'tr', parentSpanId: 'agent-1', operationName: 'execute_tool', toolName: 'run_in_terminal', startTimeMs: t0 + 500, endTimeMs: t0 + 60_000 });
+      const detail = aggregator.aggregateSessionDetail('tr', [
+        chat('c1', 'claude-opus-4-5', t0, 2000, 200),
+        chat('c2', 'claude-opus-4-5', t0 + 70_000, 1000, 400),
+        chat('c3', 'gpt-4.1', t0 + 1000, 1000, 100),
+      ], undefined, [tool]);
+      const rates = new Map(detail.turns[0].spans.map(s => [s.spanId, s.tokensPerSec]));
+      expect(rates.get('c1')).toBeNull();
+      expect(rates.get('c2')).toBe(400);
+      expect(rates.get('c3')).toBeNull();
+      const byModel = new Map(detail.byModel.map(m => [m.model, m.rateTokensPerSec]));
+      expect(byModel.get('claude-opus-4-5')).toBe(400);
+      expect(byModel.get('gpt-4.1')).toBeNull();
+    });
+
+    it('reports nothing when tool data is unavailable', () => {
+      const detail = aggregator.aggregateSessionDetail('tr', [chat('c1', 'claude-opus-4-5', t0, 2000, 200)]);
+      expect(detail.turns[0].spans[0].tokensPerSec).toBeNull();
+      expect(detail.byModel[0].rateTokensPerSec).toBeNull();
+    });
+  });
+
   describe('tool usage distribution', () => {
     it('summarises tool calls per turn and per session, counting bound and unbound calls', () => {
       const t0 = 5_000_000;

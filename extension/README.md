@@ -106,8 +106,12 @@ Each session is badged with where it ran: **local** for built-in Copilot Chat (t
 
 Per-model rows may carry a small badge:
 
-- **estimated** — the model wasn't in the built-in pricing table, so its rate was inferred from a related model family. The cost is approximate.
+- **estimated** (`~est` on the Models tab) — the model wasn't in the built-in pricing table, so its rate was inferred from a related model family or an older version of the same model (e.g. `claude-opus-5-6` priced as `claude-opus-5`). The cost is approximate.
 - **unpriced** — no pricing could be resolved at all, so the model's tokens are shown but contribute `$0` to totals. Add a [custom pricing override](#custom-pricing-overrides) to price it.
+
+Next to the estimated cost, the sidebar and dashboard also show **Copilot reported** — the AI credits Copilot recorded on each model call (1 credit = $0.01). It's marked **partial** when some priced calls in the period carried no credit data.
+
+**Tok/s** (per model call and per model in a session) is output tokens divided by the call's duration, so it includes time to first token and reasoning. It is left blank when it can't be measured exactly — when a tool (such as a terminal command) ran during the call, or tool data is unavailable.
 
 ### Commands
 
@@ -211,7 +215,8 @@ running when they started.
 Cost tracking reads `agent-traces.db`, which Copilot Chat only writes when its
 OpenTelemetry tracing is enabled. Run **Copilot Live Cost & Token Tracker: Enable
 OpenTelemetry Tracing** (or enable
-`github.copilot.chat.otel.dbSpanExporter.enabled` yourself), run a Copilot Chat
+`github.copilot.chat.otel.dbSpanExporter.enabled` yourself, plus
+`chat.agentHost.otel.dbSpanExporter.enabled` for Copilot harness sessions), run a Copilot Chat
 session, and restart VS Code if the file still isn't created. Until then, you can
 set `copilotLiveCostTracker.costDataSource` to `with-fallback` to estimate from
 debug logs (cache-write data will be missing).
