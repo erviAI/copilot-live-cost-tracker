@@ -3,6 +3,18 @@
 All notable changes to the **Copilot Live Cost & Token Tracker** extension are
 documented in this file, with an emphasis on what changed for you, the user.
 
+## [1.9.0](https://github.com/erviAI/copilot-live-cost-tracker/compare/v1.8.8...v1.9.0) (2026-12-03)
+
+
+### Features
+
+* track Copilot harness (Agent Host) sessions and cost ([#140](https://github.com/erviAI/copilot-live-cost-tracker/issues/140)) ([2c98d63](https://github.com/erviAI/copilot-live-cost-tracker/commit/2c98d6365563d4f8158ffd597728377d83fbb3e7))
+
+
+### Bug Fixes
+
+* **deps:** patch audit vulnerabilities and require VS Code 1.146 ([#142](https://github.com/erviAI/copilot-live-cost-tracker/issues/142)) ([aea24de](https://github.com/erviAI/copilot-live-cost-tracker/commit/aea24de17aee0f77ad907fe82cbad45634a160cd))
+
 ## [1.8.8](https://github.com/erviAI/copilot-live-cost-tracker/compare/v1.8.7...v1.8.8) (2026-11-19)
 
 
