@@ -61,7 +61,9 @@ jobs:
         run: npm ci
 
       - name: Use minimum-supported VS Code types
-        run: npm install --save-dev --save-exact --ignore-scripts @types/vscode@1.125.0
+        # Type-check against the oldest VS Code in engines.vscode, not newer types.
+        shell: bash
+        run: npm install --save-dev --save-exact --ignore-scripts "@types/vscode@$(node -p "require('./package.json').engines.vscode.replace(/^[^0-9]*/, '')")"
 
       - name: Check compatibility
         run: npm run typecheck
