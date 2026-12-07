@@ -30,15 +30,14 @@ export const DEFAULT_PRICING: Record<string, ModelPricing> = {
   'claude-opus-5-5': { input: 4.00, output: 20.00, cached: 0.20, cacheWrite: 5.00 },
   'claude-sonnet-5': { input: 2.00, output: 10.00, cached: 0.20, cacheWrite: 2.50 },
   'claude-sonnet-5-5': { input: 2.00, output: 10.00, cached: 0.10, cacheWrite: 2.50 },
-  'claude-opus-4-8-(fast-mode)-(preview)': { input: 10.00, output: 50.00, cached: 1.00, cacheWrite: 12.50 },
   'claude-fable-5': { input: 10.00, output: 50.00, cached: 1.00, cacheWrite: 12.50 },
   'claude-fable-5-1': { input: 10.00, output: 50.00, cached: 0.25, cacheWrite: 12.50 },
   'claude-fable-5-2': { input: 8.00, output: 40.00, cached: 0.20, cacheWrite: 10.00 },
 
   // Google
   'gemini-3.8-flash': { input: 0.75, output: 3.75, cached: 0.075 },
-  'gemini-4-argon': { input: 2.00, output: 10.00, cached: 0.10 },
-  'gemini-4-carbon': { input: 2.00, output: 10.00, cached: 0.10 },
+  'gemini-4-argon': { input: 4.00, output: 20.00, cached: 0.20 },
+  'gemini-4-carbon': { input: 4.00, output: 20.00, cached: 0.20 },
   'gemini-4-hydrogen': { input: 1.50, output: 7.50, cached: 0.075 },
   'gemini-4-neon': { input: 3.00, output: 15.00, cached: 0.15 },
 
@@ -86,4 +85,5 @@ export const DEFAULT_PRICING: Record<string, ModelPricing> = {
   'gemini-3.7-flash': { input: 0.75, output: 3.75, cached: 0.075 },
   'gpt-5.6-terra': { input: 2.00, output: 12.00, cached: 0.20, cacheWrite: 2.50, longContext: { thresholdTokens: 272000, input: 4.00, output: 18.00, cached: 0.40, cacheWrite: 5.00 } },
   'claude-opus-5': { input: 5.00, output: 25.00, cached: 0.50, cacheWrite: 6.25 },
+  'claude-opus-4-8-(fast-mode)-(preview)': { input: 10.00, output: 50.00, cached: 1.00, cacheWrite: 12.50 },
 };
