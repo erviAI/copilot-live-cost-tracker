@@ -6,7 +6,7 @@ import { autoTurnLabel, classifyTurnOrigin } from './turnOrigin.js';
 import { attributeToolCosts, bindToolsToModelCalls, groupToolSpansBySession, toolUsageFromCalls, toolUsageFromSpans } from './toolUsage.js';
 
 /** GitHub bills one AI credit at one US cent; spans report credits in nano-AIU. */
-const USD_PER_NANO_AIU = 0.01 / 1e9;
+export const USD_PER_NANO_AIU = 0.01 / 1e9;
 
 /**
  * Duration to use for a call's output-tokens-per-second, or null when the rate

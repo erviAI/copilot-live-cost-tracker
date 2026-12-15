@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { randomBytes } from 'crypto';
 import type { DashboardData, BudgetState, RangePreset, RangeSummary, RecentPrompt } from '../domain/models.js';
+import type { SessionTimeline } from '../domain/sessionTimeline.js';
 import { getBudgetThresholds, getDisplayCurrency } from '../config.js';
 
 /**
@@ -20,6 +21,7 @@ export class DashboardPanel {
   private rangeSummaryHandler: ((preset: RangePreset) => Promise<RangeSummary>) | null = null;
   private sessionTurnsHandler: ((sessionId: string, withResponses: boolean) => Promise<RecentPrompt[]>) | null = null;
   private compactionSummaryHandler: ((spanId: string) => Promise<string | null>) | null = null;
+  private sessionTimelineHandler: ((sessionId: string) => Promise<SessionTimeline | null>) | null = null;
   private pendingSessionModal: { sessionId: string; traceId?: string } | null = null;
 
   private constructor(panel: vscode.WebviewPanel, private readonly extensionUri: vscode.Uri) {
@@ -78,6 +80,11 @@ export class DashboardPanel {
   /** Set the handler invoked when the webview lazily requests a compaction summary. */
   setCompactionSummaryHandler(handler: (spanId: string) => Promise<string | null>): void {
     this.compactionSummaryHandler = handler;
+  }
+
+  /** Set the handler invoked when the webview requests a session's token-story timeline. */
+  setSessionTimelineHandler(handler: (sessionId: string) => Promise<SessionTimeline | null>): void {
+    this.sessionTimelineHandler = handler;
   }
 
   /** Push new dashboard data to the panel. */
@@ -153,6 +160,23 @@ export class DashboardPanel {
         if (this.compactionSummaryHandler && typeof spanId === 'string' && spanId.length > 0) {
           const summary = await this.compactionSummaryHandler(spanId);
           this.panel.webview.postMessage({ type: 'compactionSummary', spanId, summary });
+        }
+        break;
+      }
+      case 'sessionTimeline': {
+        const { sessionId, known } = message as { sessionId?: unknown; known?: unknown };
+        if (this.sessionTimelineHandler && typeof sessionId === 'string' && sessionId.length > 0) {
+          let timeline: SessionTimeline | null = null;
+          try {
+            timeline = await this.sessionTimelineHandler(sessionId);
+          } catch {
+            // The story is optional; the section stays hidden.
+          }
+          if (timeline && typeof known === 'string' && timeline.signature === known) {
+            this.panel.webview.postMessage({ type: 'sessionTimeline', sessionId, timeline: null, unchanged: true });
+          } else {
+            this.panel.webview.postMessage({ type: 'sessionTimeline', sessionId, timeline });
+          }
         }
         break;
       }

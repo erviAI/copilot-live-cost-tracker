@@ -1,4 +1,5 @@
 import type { Span, ToolCallSpan, TurnText } from '../domain/models.js';
+import type { SessionTimeline } from '../domain/sessionTimeline.js';
 
 /**
  * Interface for accessing token/span data from agent-traces.db.
@@ -79,6 +80,16 @@ export interface ISpanResponseProvider {
 export interface ICompactionSummaryProvider {
   /** Resolve a compaction span id → the summary text it produced. */
   getCompactionSummary(spanId: string): Promise<string | null>;
+}
+
+/**
+ * Optional capability for sources that can build a per-call timeline of a
+ * session (tokens, prompt cache, cost, mode and model switches) for the
+ * session view's token story.
+ */
+export interface ISessionTimelineProvider {
+  /** The session's timeline, or null when it has no readable log or no calls. */
+  getSessionTimeline(sessionId: string): Promise<SessionTimeline | null>;
 }
 
 /**

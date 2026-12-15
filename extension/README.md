@@ -196,12 +196,54 @@ Host picks the setting up. The extension then reads:
 |------|------|
 | `<VS Code user data>/agent-host/otel/agent-host-traces.db` (e.g. `%APPDATA%\Code\agent-host\otel\`) | Model calls, tokens, cache read/write, tool calls |
 | `~/.copilot/session-store.db` (or `$COPILOT_HOME`) | Session titles and repository |
-| `~/.copilot/session-state/<session-id>/events.jsonl` | Prompt and response text for each per-prompt row |
+| `~/.copilot/session-state/<session-id>/events.jsonl` | Prompt and response text for each per-prompt row, and the [token story](#token-story) |
 
 Set `copilotLiveCostTracker.agentHost.enabled` to `false` to exclude them.
 A harness session's cost is broken down per prompt: model calls are grouped by
 the prompt (interaction) that triggered them, and tool calls by the prompt
 running when they started.
+
+#### Token story
+
+Opening a harness session also shows a **Token story** chart, read from the
+session's `events.jsonl`. It has one bar per model call:
+
+- Each bar is the prompt that was sent, split into cache read, cache write and
+  uncached input.
+- A line shows the running cost, from the AI credits Copilot reported.
+- Markers show prompts, mode and model switches, compactions and cache expiries.
+- A lane shows subagent runs.
+- A strip shows how long Copilot waited before each call, against the prompt
+  cache's lifetime.
+
+Hover a bar for its details, or click it to open the prompt it belongs to.
+The chart fits the whole session by default. For long sessions, zoom in with
+**+** / **−** or Ctrl+wheel (Cmd+wheel on macOS) and scroll sideways; the axes
+stay in place, and **Fit** goes back to the overview.
+
+Below the chart, **Where the money went** splits the total by what was paid
+for: cache writes, cache reads, output, uncached input, compaction summaries,
+subagents and cost outside the log, with the average agent call underneath.
+Beside it, **Why the cache was written** says why each call wrote to
+the cache: the context grew, a compaction or a cache expiry forced a rewrite,
+the prompt was rebuilt, or the session started. For expiries it estimates how
+much more the rewrite cost than reading the cache back. Hover a key for its
+token count and rate.
+
+The tiles count agent calls and prompts as the log records them, so they can
+differ from the header line, which reads the trace database:
+
+- Messages sent while Copilot was still working on a turn are counted
+  separately ("sent while working"), as the header does.
+- Compaction summary calls are listed separately from agent calls.
+- A compaction that was cancelled is drawn as a faint dotted line. It does not
+  count as a compaction, but its cost is still included.
+
+The chart covers everything in the log, including calls the trace database has
+already dropped. Its total can therefore be higher than the session's
+**Copilot reported** figure. A forked session counts only its own calls; a
+button shows the parent's calls greyed out. Built-in Chat sessions have no
+`events.jsonl` and show no chart.
 
 ## Known Limitations
 

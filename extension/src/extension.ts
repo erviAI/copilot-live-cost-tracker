@@ -6,6 +6,7 @@ import { AgentTracesRepository } from './data/AgentTracesRepository.js';
 import { CompositeSpanRepository } from './data/CompositeSpanRepository.js';
 import { CompositeTitleResolver, CompositeTurnTextProvider } from './data/CompositeTitleResolver.js';
 import { HarnessSessionRepository } from './data/HarnessSessionRepository.js';
+import { HarnessTimelineRepository } from './data/HarnessTimelineRepository.js';
 import { DebugLogsRepository } from './data/DebugLogsRepository.js';
 import { StateRepository } from './data/StateRepository.js';
 import { disposeWorker } from './data/sqlite.js';
@@ -38,6 +39,8 @@ export function activate(context: vscode.ExtensionContext): void {
   const harnessSpanRepo = AgentTracesRepository.forAgentHost(userDir);
   // Built-in Copilot Chat and Copilot harness traces, read as one source.
   const harnessSessions = new HarnessSessionRepository();
+  // Per-call token story of harness sessions, read from the same events.jsonl logs.
+  const harnessTimelines = new HarnessTimelineRepository();
   const spanRepo = new CompositeSpanRepository([
     { name: 'Copilot Chat', repo: chatSpanRepo, enabled: () => true },
     { name: 'Copilot harness', repo: harnessSpanRepo, enabled: isAgentHostEnabled, labels: harnessSessions },
@@ -132,6 +135,7 @@ export function activate(context: vscode.ExtensionContext): void {
       panel.setRangeSummaryHandler((preset) => trackingService.getRangeSummary(preset));
       panel.setSessionTurnsHandler((sessionId, withResponses) => trackingService.getSessionTurns(sessionId, withResponses));
       panel.setCompactionSummaryHandler((spanId) => trackingService.getCompactionSummary(spanId));
+      panel.setSessionTimelineHandler(async (sessionId) => isAgentHostEnabled() ? harnessTimelines.getSessionTimeline(sessionId) : null);
       const data = trackingService.getLastData();
       if (data) {
         panel.update(data, budgetService.evaluate(data));
