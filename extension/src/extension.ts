@@ -20,7 +20,7 @@ import { StatusBarController } from './presentation/StatusBarController.js';
 import { SidebarWebviewProvider } from './presentation/SidebarWebviewProvider.js';
 import { DashboardPanel } from './presentation/DashboardPanel.js';
 import { VsCodeNotifier } from './presentation/VsCodeNotifier.js';
-import { getPollingInterval, getBudgetThresholds, getPricingOverrides, getCostDataSource, getHistoryEnabled, getHistoryRetentionDays, getHistoryScrapeInterval, isAgentHostEnabled, getMissingOtelSettings, AGENT_HOST_OTEL_DB_SPAN_EXPORTER_SETTING } from './config.js';
+import { getPollingInterval, getBudgetThresholds, getPricingOverrides, getCostDataSource, getHistoryEnabled, getHistoryRetentionDays, getHistoryScrapeInterval, isAgentHostEnabled, areHelperSessionsShown, getMissingOtelSettings, AGENT_HOST_OTEL_DB_SPAN_EXPORTER_SETTING } from './config.js';
 import { createLogger } from './logger.js';
 
 let _trackingService: CostTrackingService | null = null;
@@ -80,6 +80,7 @@ export function activate(context: vscode.ExtensionContext): void {
     spanRepo // ...and compaction summaries, which only trace DBs record
   );
   _trackingService = trackingService;
+  trackingService.setHelperSessionFilter(harnessSessions, areHelperSessionsShown);
 
   const budgetService = new BudgetAlertService(getBudgetThresholds, new VsCodeNotifier());
 
@@ -170,7 +171,8 @@ export function activate(context: vscode.ExtensionContext): void {
         trackingService.setScrapeInterval(getHistoryScrapeInterval());
         trackingService.onConfigurationChanged();
       }
-      if (e.affectsConfiguration('copilotLiveCostTracker.agentHost.enabled')) {
+      if (e.affectsConfiguration('copilotLiveCostTracker.agentHost.enabled')
+        || e.affectsConfiguration('copilotLiveCostTracker.agentHost.showHelperSessions')) {
         void trackingService.refresh();
       }
       // Re-arm the alert debounce when notifications are toggled, so enabling

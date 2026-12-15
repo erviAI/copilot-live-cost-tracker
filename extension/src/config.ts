@@ -17,6 +17,11 @@ export function isAgentHostEnabled(): boolean {
   return vscode.workspace.getConfiguration(SECTION).get<boolean>('agentHost.enabled', true);
 }
 
+/** Whether the Agent Host's background helper conversations appear in session lists. */
+export function areHelperSessionsShown(): boolean {
+  return vscode.workspace.getConfiguration(SECTION).get<boolean>('agentHost.showHelperSessions', false);
+}
+
 /**
  * VS Code setting that makes the Agent Host (Copilot harness) persist its spans
  * to `agent-host/otel/agent-host-traces.db`. Read when the Agent Host starts.

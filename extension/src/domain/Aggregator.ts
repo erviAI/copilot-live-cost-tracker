@@ -38,7 +38,9 @@ export class Aggregator {
     sessionTitles: Map<string, string>,
     currentSessionId: string | null,
     sessionWorkspaces?: Map<string, string | null>,
-    toolSpans?: ToolCallSpan[]
+    toolSpans?: ToolCallSpan[],
+    /** Sessions left out of `recentSessions`; their costs still count everywhere else. */
+    hiddenSessionIds?: ReadonlySet<string>
   ): DashboardData {
     const now = new Date();
     const todayStart = startOfDay(now).getTime();
@@ -117,7 +119,7 @@ export class Aggregator {
         contextWeightTokens: computeContextWeight(sessionSpans),
       },
       last7Days: this.buildDailyBuckets(allSpans, now),
-      recentSessions: this.buildRecentSessions(allSpans, sessionTitles, sessionWorkspaces, 20, toolSpansBySession, toolCosts),
+      recentSessions: this.buildRecentSessions(allSpans, sessionTitles, sessionWorkspaces, 20, toolSpansBySession, toolCosts, hiddenSessionIds),
       compactionCalls: compactionCalls.length > 0 ? compactionCalls : undefined,
       updatedAt: now.toISOString(),
     };
@@ -390,7 +392,8 @@ export class Aggregator {
     workspaces?: Map<string, string | null>,
     limit = 20,
     toolSpansBySession?: Map<string, ToolCallSpan[]> | null,
-    toolCosts?: Map<string, number> | null
+    toolCosts?: Map<string, number> | null,
+    hiddenSessionIds?: ReadonlySet<string>
   ): SessionInfo[] {
     // Only include spans that belong to a real chat session (have chat_session_id).
     // Spans with only conversation_id are background/inline completions, not user sessions.
@@ -414,6 +417,7 @@ export class Aggregator {
     // Build session info sorted by most recent
     const sessionInfos: SessionInfo[] = [];
     for (const [sessionId, sessionSpans] of sessions) {
+      if (hiddenSessionIds?.has(sessionId)) continue;
       const period = this.aggregatePeriod(sessionSpans);
       const startedAt = Math.min(...sessionSpans.map(s => s.startTimeMs));
       const endedAt = Math.max(...sessionSpans.map(s => s.endTimeMs));

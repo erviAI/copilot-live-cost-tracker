@@ -48,6 +48,11 @@ export interface IToolCallProvider {
   getToolCallsSince(timestampMs: number): Promise<ToolCallSpan[]>;
 }
 
+/** Whether a session has a chat log on disk, i.e. a conversation the user could open. */
+export interface ISessionLogProbe {
+  hasSessionLog(sessionId: string): Promise<boolean>;
+}
+
 /**
  * Optional capability for sources that can resolve full per-turn text
  * (user prompt + assistant response) from session-store.db. Kept separate from

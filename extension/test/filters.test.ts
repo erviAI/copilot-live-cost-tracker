@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { isIgnoredAgent, IGNORED_AGENT_NAMES, isCompactionAgent } from '../src/domain/filters.js';
+import { isIgnoredAgent, IGNORED_AGENT_NAMES, isCompactionAgent, freeHarnessSessionIds } from '../src/domain/filters.js';
 import type { Span } from '../src/domain/models.js';
 
 function spanWithAgent(agentName: string | null): Span {
@@ -72,5 +72,20 @@ describe('isCompactionAgent', () => {
     expect(isCompactionAgent(spanWithAgent('panel/editAgent'))).toBe(false);
     expect(isCompactionAgent(spanWithAgent('tool/runSubagent-Explore'))).toBe(false);
     expect(isCompactionAgent(spanWithAgent('title'))).toBe(false);
+  });
+});
+
+describe('freeHarnessSessionIds', () => {
+  const call = (id: string, nano: number | null | undefined, source?: 'harness'): Span =>
+    ({ ...spanWithAgent(null), chatSessionId: id, conversationId: id, reportedNanoAiu: nano, source });
+
+  it('keeps only harness sessions reported at exactly 0 credits on every call', () => {
+    const spans = [
+      call('helper', 0, 'harness'),
+      call('paid', 0, 'harness'), call('paid', 1_000, 'harness'),
+      call('unreported', null, 'harness'),
+      call('chat', 0),
+    ];
+    expect(freeHarnessSessionIds(spans)).toEqual(['helper']);
   });
 });

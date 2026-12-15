@@ -1,12 +1,12 @@
 import * as vscode from 'vscode';
-import type { ISpanRepository, ISessionTitleResolver, ITurnLabelProvider, IToolCallProvider, ITurnTextProvider, ISpanResponseProvider, ICompactionSummaryProvider } from '../data/interfaces.js';
+import type { ISpanRepository, ISessionTitleResolver, ITurnLabelProvider, IToolCallProvider, ITurnTextProvider, ISpanResponseProvider, ICompactionSummaryProvider, ISessionLogProbe } from '../data/interfaces.js';
 import type { Span, DashboardData, SessionDetailData, DataSourceStatus, PeriodCost, RangePreset, RangeSummary, RecentPrompt, DailyAggregate, ModelDetailBreakdown, ToolCallSpan } from '../domain/models.js';
 import type { CostDataSource } from '../config.js';
 import type { CostHistoryService } from './CostHistoryService.js';
 import { Aggregator } from '../domain/Aggregator.js';
 import { buildRangeSummary, periodCostToDailyAggregate, RANGE_PRESETS } from '../domain/rangeSummary.js';
 import { bucketSessionsByDay, sessionsToDailyAggregate } from '../domain/dailyAggregation.js';
-import { isIgnoredAgent } from '../domain/filters.js';
+import { freeHarnessSessionIds, isIgnoredAgent } from '../domain/filters.js';
 import { isSubagentSessionId } from '../domain/sessionIds.js';
 import { logger } from '../logger.js';
 
@@ -36,6 +36,7 @@ export class CostTrackingService implements vscode.Disposable {
   private paintedOnce = false;
   /** In-flight session detail loads, keyed by response mode + session id. */
   private readonly detailLoads = new Map<string, Promise<SessionDetailData | null>>();
+  private helperFilter: { probe: ISessionLogProbe; show: () => boolean } | null = null;
 
   constructor(
     private readonly spanRepo: ISpanRepository,
@@ -60,6 +61,26 @@ export class CostTrackingService implements vscode.Disposable {
       logger.warn(`Failed to read compaction summary for span ${spanId}: ${String(err)}`);
       return null;
     }
+  }
+
+  /**
+   * Hide the Agent Host's background helper conversations from session lists
+   * unless `show()` is true. A helper is a harness session with no chat log and
+   * 0 AI credits reported on every call; its cost still counts in totals.
+   */
+  setHelperSessionFilter(probe: ISessionLogProbe, show: () => boolean): void {
+    this.helperFilter = { probe, show };
+  }
+
+  private async findHelperSessions(spans: Span[]): Promise<Set<string>> {
+    const hidden = new Set<string>();
+    const filter = this.helperFilter;
+    if (!filter || filter.show()) return hidden;
+    await Promise.all(freeHarnessSessionIds(spans).map(async id => {
+      // An unreadable log keeps the session visible.
+      if (!(await filter.probe.hasSessionLog(id).catch(() => true))) hidden.add(id);
+    }));
+    return hidden;
   }
 
   /** Attach a history service for periodic persistence */
@@ -387,14 +408,15 @@ export class CostTrackingService implements vscode.Disposable {
       logger.info(`Polled ${traceSpans.length} trace spans + ${backfillSpans.length} debug-log spans (source: ${costDataSource})`);
 
       // Detect current session: most recent activity
-      this.currentSessionId = this.detectCurrentSession(spans);
+      const helperSessions = await this.findHelperSessions(spans);
+      this.currentSessionId = this.detectCurrentSession(spans, helperSessions);
 
       // First paint shows costs straight away; resolving titles walks every
       // workspace on disk, so it must not gate the initial render.
       if (!this.paintedOnce) {
         this.paintedOnce = true;
         const provisional = this.aggregator.buildDashboard(
-          spans, new Map(), this.currentSessionId, new Map(), undefined
+          spans, new Map(), this.currentSessionId, new Map(), undefined, helperSessions
         );
         provisional.dataSourceStatus = dataSourceStatus;
         provisional.titlesPending = true;
@@ -412,7 +434,7 @@ export class CostTrackingService implements vscode.Disposable {
       const toolStats = tracesAvailable ? await this.fetchToolStats(sevenDaysAgo) : undefined;
 
       // Build dashboard
-      this.lastData = this.aggregator.buildDashboard(spans, titles, this.currentSessionId, sessionWorkspaces, toolStats);
+      this.lastData = this.aggregator.buildDashboard(spans, titles, this.currentSessionId, sessionWorkspaces, toolStats, helperSessions);
       this.lastData.dataSourceStatus = dataSourceStatus;
       this._onDidUpdate.fire(this.lastData);
 
@@ -446,12 +468,13 @@ export class CostTrackingService implements vscode.Disposable {
    * Detect the current active session.
    * Heuristic: the session with the most recent span activity.
    */
-  private detectCurrentSession(spans: Span[]): string | null {
+  private detectCurrentSession(spans: Span[], hiddenSessionIds: ReadonlySet<string> = new Set()): string | null {
     if (spans.length === 0) return null;
 
     // Exclude internal/utility agents (e.g. copilotLanguageModelWrapper) that
-    // are not user-facing chat sessions.
-    const candidates = spans.filter(s => !isIgnoredAgent(s));
+    // are not user-facing chat sessions, and hidden helper sessions.
+    const candidates = spans.filter(s =>
+      !isIgnoredAgent(s) && !hiddenSessionIds.has(s.chatSessionId ?? s.conversationId ?? ''));
     if (candidates.length === 0) return null;
 
     // Find the most recent span

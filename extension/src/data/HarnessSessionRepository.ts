@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as readline from 'readline';
-import type { ISessionTitleResolver, ITurnLabelProvider, ITurnTextProvider } from './interfaces.js';
+import type { ISessionLogProbe, ISessionTitleResolver, ITurnLabelProvider, ITurnTextProvider } from './interfaces.js';
 import type { TurnText } from '../domain/models.js';
 import { openDatabase, type Database } from './sqlite.js';
 import { capTurnText } from './StateRepository.js';
@@ -28,7 +28,7 @@ export function resolveCopilotHome(env: NodeJS.ProcessEnv = process.env): string
  * `session-state/<id>/events.jsonl`. Session ids there equal the trace DB's
  * `conversation_id`. Best-effort: absent or unreadable files yield empty maps.
  */
-export class HarnessSessionRepository implements ISessionTitleResolver, ITurnLabelProvider, ITurnTextProvider {
+export class HarnessSessionRepository implements ISessionTitleResolver, ITurnLabelProvider, ITurnTextProvider, ISessionLogProbe {
   private titles: Map<string, string> | null = null;
   private workspaces: Map<string, string> | null = null;
   /** Per-prompt text per session, reused while the events file is unchanged. */
@@ -107,6 +107,20 @@ export class HarnessSessionRepository implements ISessionTitleResolver, ITurnLab
     }
     this.promptCache.set(sessionId, { stamp, prompts });
     return prompts;
+  }
+
+  /**
+   * Every harness chat writes `session-state/<id>/events.jsonl` from its first
+   * event. The Agent Host's own one-call helper conversations write none.
+   */
+  async hasSessionLog(sessionId: string): Promise<boolean> {
+    if (!SAFE_SESSION_ID.test(sessionId)) return false;
+    try {
+      await fs.promises.access(path.join(this.sessionStateDir, sessionId, 'events.jsonl'));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async isAvailable(): Promise<boolean> {

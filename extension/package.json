@@ -203,6 +203,11 @@
           "default": true,
           "markdownDescription": "Include Copilot harness sessions (VS Code Agents view / Agent Host) in costs and session lists. Requires `#chat.agentHost.otel.dbSpanExporter.enabled#` so VS Code writes `agent-host/otel/agent-host-traces.db`."
         },
+        "copilotLiveCostTracker.agentHost.showHelperSessions": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Show the Agent Host's background helper conversations (for example a single free `gpt-4o-mini` call) in session lists. A harness session counts as a helper when it has no chat log in `~/.copilot/session-state` and Copilot reported 0 AI credits for every call. Their tokens still count in totals and the per-model breakdown either way."
+        },
         "copilotLiveCostTracker.history.enabled": {
           "type": "boolean",
           "default": true,

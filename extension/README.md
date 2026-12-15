@@ -140,6 +140,7 @@ All settings are under `copilotLiveCostTracker.*` in VS Code Settings:
 | `pricingOverrides` | `{}` | Custom model pricing (per 1M tokens) — see example below |
 | `costDataSource` | `agent-traces-only` | Data source strategy: `agent-traces-only` (recommended) or `with-fallback` (use debug logs when `agent-traces.db` is unavailable; cache-write data is then missing) |
 | `agentHost.enabled` | `true` | Include Copilot harness sessions (VS Code Agents view) — see [Copilot harness sessions](#copilot-harness-sessions) |
+| `agentHost.showHelperSessions` | `false` | List the Agent Host's background helper conversations as sessions |
 | `history.enabled` | `true` | Persist daily aggregates to disk |
 | `history.retentionDays` | `90` | Days to keep history files |
 | `history.scrapeInterval` | `30` | Poll cycles between history writes (30 cycles ≈ 5 min at the default 10s polling) |
@@ -199,6 +200,13 @@ Host picks the setting up. The extension then reads:
 | `~/.copilot/session-state/<session-id>/events.jsonl` | Prompt and response text for each per-prompt row, and the [token story](#token-story) |
 
 Set `copilotLiveCostTracker.agentHost.enabled` to `false` to exclude them.
+
+The Agent Host also makes its own short background calls (for example one free
+`gpt-4o-mini` call), each recorded as a separate conversation. These are left
+out of session lists: a harness session counts as such a helper when it has no
+`events.jsonl` and Copilot reported 0 AI credits for every call. Their tokens
+still count in totals and the per-model breakdown. Set
+`copilotLiveCostTracker.agentHost.showHelperSessions` to `true` to list them.
 A harness session's cost is broken down per prompt: model calls are grouped by
 the prompt (interaction) that triggered them, and tool calls by the prompt
 running when they started.
