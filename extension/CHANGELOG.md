@@ -3,6 +3,19 @@
 All notable changes to the **Copilot Live Cost & Token Tracker** extension are
 documented in this file, with an emphasis on what changed for you, the user.
 
+## [1.10.0](https://github.com/erviAI/copilot-live-cost-tracker/compare/v1.9.0...v1.10.0) (2026-12-15)
+
+
+### Features
+
+* show Copilot-reported cost, flag estimated pricing, exact tok/s ([#148](https://github.com/erviAI/copilot-live-cost-tracker/issues/148)) ([75ff6f9](https://github.com/erviAI/copilot-live-cost-tracker/commit/75ff6f91f36fe26539cc551dcfcd459d48fbbe6c))
+* token story chart for Copilot harness sessions ([#149](https://github.com/erviAI/copilot-live-cost-tracker/issues/149)) ([24d90fa](https://github.com/erviAI/copilot-live-cost-tracker/commit/24d90fa1118a197d4a2f7768d27b4011eec121f5))
+
+
+### Bug Fixes
+
+* **models:** add gpt-6.3-astra; drop claude-opus-4-8-(fast-mode)-(preview) ([#144](https://github.com/erviAI/copilot-live-cost-tracker/issues/144)) ([8ab9dd7](https://github.com/erviAI/copilot-live-cost-tracker/commit/8ab9dd7486aba8cad903a778b365aa1545f00ab1))
+
 ## [1.9.0](https://github.com/erviAI/copilot-live-cost-tracker/compare/v1.8.8...v1.9.0) (2026-12-03)
 
 
