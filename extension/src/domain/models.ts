@@ -3,6 +3,12 @@
  * All types are plain data structures — no behavior.
  */
 
+/**
+ * Where a span was recorded. Absent means built-in Copilot Chat
+ * (`agent-traces.db`); `harness` is the Copilot harness / VS Code Agent Host.
+ */
+export type SpanSource = 'harness';
+
 /** Raw span data from agent-traces.db */
 export interface Span {
   spanId: string;
@@ -44,6 +50,25 @@ export interface Span {
   toolArgs?: string | null;
   /** Tool call result/output, populated only for execute_tool spans (capped). */
   toolResult?: string | null;
+  /** Recording source; absent for built-in Copilot Chat. */
+  source?: SpanSource;
+  /**
+   * AI credits Copilot reported for this call, in nano-AIU
+   * (`github.copilot.nano_aiu` / `copilot_chat.copilot_usage_nano_aiu`).
+   * Null or absent when the call carried no credit figure.
+   */
+  reportedNanoAiu?: number | null;
+}
+
+/**
+ * What Copilot itself reported for a set of calls, as opposed to the cost this
+ * extension estimates from token counts and published rates.
+ */
+export interface ReportedCost {
+  /** USD, at GitHub's one US cent per AI credit. */
+  cost: number;
+  /** True when some priced calls carried no credit figure, so `cost` understates spend. */
+  partial: boolean;
 }
 
 /** Full user/assistant text for a single turn (from session-store.db). */
@@ -84,6 +109,8 @@ export interface PeriodCost {
   byTool?: ToolUsageStat[];
   /** Conversation-compaction share of this period; absent when there was none. */
   compaction?: CompactionCost;
+  /** Cost Copilot reported for these calls; absent when none reported credits. */
+  reported?: ReportedCost;
 }
 
 /**
@@ -172,6 +199,10 @@ export interface SessionInfo {
   byModel: ModelCost[];
   /** Tool-call distribution for this session; absent when tool data is unavailable. */
   byTool?: ToolUsageStat[];
+  /** Recording source; absent for built-in Copilot Chat. */
+  source?: SpanSource;
+  /** Cost Copilot reported for this session; absent when none reported credits. */
+  reported?: ReportedCost;
 }
 
 /** Daily bucket for the 7-day chart */
@@ -248,6 +279,12 @@ export interface SpanDetail {
   reasoningTokens: number;
   totalCost: number;
   durationMs: number;
+  /**
+   * Output tokens per second of call duration. Null when it can't be measured
+   * exactly: no output, no duration, tool data unavailable, or a tool ran
+   * during the call.
+   */
+  tokensPerSec?: number | null;
   startTimeMs: number;
   operationName: string | null;
   toolName: string | null;
@@ -283,6 +320,8 @@ export interface TurnCost {
   totalCost: number;
   durationMs: number;
   spans: SpanDetail[];
+  /** Cost Copilot reported for this turn; absent when none reported credits. */
+  reported?: ReportedCost;
   /** Subagent calls nested within this turn */
   children?: TurnCost[];
   /** Tool / function calls made while handling this turn */
@@ -325,7 +364,8 @@ export interface ToolCall {
 /** Per-model breakdown with rate and cache hit stats */
 export interface ModelDetailBreakdown extends ModelCost {
   avgDurationMs: number;
-  rateTokensPerSec: number;
+  /** Output tokens per second over measurable calls only (see SpanDetail.tokensPerSec); null when none. */
+  rateTokensPerSec: number | null;
   cacheHitPct: number;
 }
 
@@ -338,6 +378,8 @@ export interface SessionDetailData {
   byTool?: ToolUsageStat[];
   totalCost: number;
   totalLlmCalls: number;
+  /** Cost Copilot reported for this session; absent when none reported credits. */
+  reported?: ReportedCost;
   /**
    * True when this detail was reconstructed from persisted history because the
    * live per-turn spans are no longer in agent-traces.db (the DB was cleaned).

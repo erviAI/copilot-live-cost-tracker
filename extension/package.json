@@ -2,7 +2,7 @@
   "name": "copilot-live-cost-tracker",
   "displayName": "Copilot Live Cost & Token Tracker",
   "description": "See your GitHub Copilot spend live — real-time tokens, cost, and credits with a status bar gauge, sidebar, and multi-tab dashboard. 100% local.",
-  "version": "1.8.8",
+  "version": "1.9.0",
   "publisher": "ervi",
   "author": "erviAI",
   "license": "MIT",
@@ -20,7 +20,7 @@
     "theme": "dark"
   },
   "engines": {
-    "vscode": "^1.125.0"
+    "vscode": "^1.146.0"
   },
   "categories": [
     "AI"
@@ -198,6 +198,11 @@
           ],
           "description": "Where to read cost data from. agent-traces.db is the recommended source as it includes accurate cache read/write token counts."
         },
+        "copilotLiveCostTracker.agentHost.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Include Copilot harness sessions (VS Code Agents view / Agent Host) in costs and session lists. Requires `#chat.agentHost.otel.dbSpanExporter.enabled#` so VS Code writes `agent-host/otel/agent-host-traces.db`."
+        },
         "copilotLiveCostTracker.history.enabled": {
           "type": "boolean",
           "default": true,
@@ -249,23 +254,23 @@
     "@eslint/js": "^10.0.1",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^24",
-    "@types/vscode": "1.125.0",
-    "@vitest/coverage-v8": "^5.1.1",
-    "@vscode/vsce": "4.1.1",
+    "@types/vscode": "~1.146.0",
+    "@vitest/coverage-v8": "^5.1.2",
+    "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
-    "eslint": "^10.15.0",
-    "prettier": "^3.10.1",
+    "eslint": "^10.16.0",
+    "prettier": "^3.10.2",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.73.0",
-    "vitest": "^5.1.1"
+    "typescript-eslint": "^8.75.0",
+    "vitest": "^5.1.0"
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",
-    "chart.js": "^4.6.1"
+    "chart.js": "^4.6.3"
   },
   "overrides": {
-    "@vscode/vsce@4.1.1": {
-      "minimatch": "^11.0.9"
+    "@vscode/vsce": {
+      "minimatch": "^11.0.8"
     }
   }
 }

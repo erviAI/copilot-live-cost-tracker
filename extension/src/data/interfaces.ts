@@ -53,8 +53,11 @@ export interface IToolCallProvider {
  * {@link ISessionTitleResolver} so title-only sources are not forced to implement it.
  */
 export interface ITurnTextProvider {
-  /** Resolve turn_index → full user/assistant text for a session. */
-  getTurnTexts(sessionId: string): Promise<Map<number, TurnText>>;
+  /**
+   * Resolve turn → full user/assistant text for a session. Keys are the turn
+   * index (built-in Chat) or the turn's trace id (Copilot harness interactions).
+   */
+  getTurnTexts(sessionId: string): Promise<Map<number | string, TurnText>>;
 }
 
 /**

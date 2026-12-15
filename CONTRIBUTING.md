@@ -61,10 +61,10 @@ updates merge themselves once CI passes; production dependencies and every major
 are reviewed by hand. The grouping and ignore rules, with their rationale, live in
 [.github/dependabot.yml](.github/dependabot.yml).
 
-Keep `@types/vscode` pinned to the minimum VS Code version in `engines.vscode`
-so CI checks that the extension only uses APIs available at that minimum.
-The extension temporarily overrides `@vscode/vsce` 4.1.1's `minimatch` to use
-a patched major. Remove the override when VSCE declares a patched version itself.
+Keep `@types/vscode` on the minimum VS Code version in `engines.vscode` and bump
+both together; `vsce` refuses to package when the types are newer.
+The extension temporarily overrides `minimatch` under `@vscode/vsce` to use a
+patched major. Remove the override when VSCE declares a patched version itself.
 
 Auto-merge relies on two repository settings that are not visible in this repository:
 

@@ -34,6 +34,8 @@ export class CostTrackingService implements vscode.Disposable {
   private getHistoryRetentionDays: () => number = () => 90;
   private lastTitleScanMs = 0;
   private paintedOnce = false;
+  /** In-flight session detail loads, keyed by response mode + session id. */
+  private readonly detailLoads = new Map<string, Promise<SessionDetailData | null>>();
 
   constructor(
     private readonly spanRepo: ISpanRepository,
@@ -187,8 +189,22 @@ export class CostTrackingService implements vscode.Disposable {
    * Get detailed breakdown for a specific session (lazy-loaded on expand).
    * `includeResponses` additionally reads per-call assistant text from the debug
    * log — only worth it when a detail modal is actually open.
+   *
+   * Open modals re-request detail every second; a large session can take longer
+   * than that to build, so concurrent requests for the same session share one
+   * load instead of queueing up on the single SQLite worker until they time out.
    */
-  async getSessionDetail(sessionId: string, includeResponses = false): Promise<SessionDetailData | null> {
+  getSessionDetail(sessionId: string, includeResponses = false): Promise<SessionDetailData | null> {
+    const key = `${includeResponses ? 'r' : 'n'}:${sessionId}`;
+    const inFlight = this.detailLoads.get(key);
+    if (inFlight) return inFlight;
+    const load = this.loadSessionDetail(sessionId, includeResponses)
+      .finally(() => this.detailLoads.delete(key));
+    this.detailLoads.set(key, load);
+    return load;
+  }
+
+  private async loadSessionDetail(sessionId: string, includeResponses: boolean): Promise<SessionDetailData | null> {
     let spans: Span[] = [];
     try {
       spans = await this.spanRepo.getSpansForSession(sessionId);
@@ -242,7 +258,7 @@ export class CostTrackingService implements vscode.Disposable {
         outputCost: 0,
         totalCost: m.totalCost,
         avgDurationMs: 0,
-        rateTokensPerSec: 0,
+        rateTokensPerSec: null,
         cacheHitPct: m.inputTokens > 0 ? Math.round((100 * m.cachedTokens) / m.inputTokens) : 0,
       }));
       return {
@@ -325,7 +341,8 @@ export class CostTrackingService implements vscode.Disposable {
           if (await this.backfillRepo.isAvailable()) {
             const raw = await this.backfillRepo.getSpansSince(sevenDaysAgo);
             backfillSpans = tracesAvailable
-              ? filterDaysCoveredByTraces(raw, traceSpans)
+              // Harness traces never cover built-in Chat days.
+              ? filterDaysCoveredByTraces(raw, traceSpans.filter(s => !s.source))
               : raw;
           }
         } catch (err) {
@@ -475,7 +492,7 @@ export class CostTrackingService implements vscode.Disposable {
   }
 
   private getUnavailableGuidance(): string {
-    return `Cost tracking reads agent-traces.db, which Copilot Chat only writes when OpenTelemetry tracing is enabled.\n\nTo fix this:\n1. Enable the setting "github.copilot.chat.otel.dbSpanExporter.enabled"\n2. Run a Copilot Chat session\n3. Restart VS Code if the file still isn't created\n\nExpected location: <VS Code user data>/User/globalStorage/github.copilot-chat/agent-traces.db`;
+    return `Cost tracking reads OpenTelemetry trace databases, which VS Code only writes when tracing is enabled.\n\nTo fix this:\n1. Run "Copilot Live Cost & Token Tracker: Enable OpenTelemetry Tracing", or enable the settings yourself:\n   - "github.copilot.chat.otel.dbSpanExporter.enabled" for Copilot Chat\n   - "chat.agentHost.otel.dbSpanExporter.enabled" for Copilot harness sessions (Agents view)\n2. Run a Copilot session\n3. Restart VS Code if no data appears\n\nExpected locations:\n- Copilot Chat: <VS Code user data>/User/globalStorage/github.copilot-chat/agent-traces.db\n- Copilot harness: <VS Code user data>/agent-host/otel/agent-host-traces.db`;
   }
 
   /**

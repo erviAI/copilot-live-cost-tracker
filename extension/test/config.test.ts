@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { areBudgetNotificationsEnabled, getBudgetThresholds } from '../src/config.js';
+import { areBudgetNotificationsEnabled, getBudgetThresholds, getMissingOtelSettings,
+  AGENT_HOST_OTEL_DB_SPAN_EXPORTER_SETTING, OTEL_DB_SPAN_EXPORTER_SETTING } from '../src/config.js';
 import { __resetMockConfiguration, __setMockConfiguration } from './mocks/vscode.js';
 
 describe('config', () => {
@@ -52,6 +53,19 @@ describe('config', () => {
       __setMockConfiguration({ 'budget.notifications.enabled': true });
 
       expect(areBudgetNotificationsEnabled()).toBe(true);
+    });
+  });
+
+  describe('getMissingOtelSettings', () => {
+    it('asks for the Agent Host exporter only when harness tracking is wanted', () => {
+      __setMockConfiguration({ [OTEL_DB_SPAN_EXPORTER_SETTING]: true });
+
+      expect(getMissingOtelSettings(false)).toEqual([]);
+      expect(getMissingOtelSettings(true)).toEqual([AGENT_HOST_OTEL_DB_SPAN_EXPORTER_SETTING]);
+    });
+
+    it('lists both exporters when neither is on', () => {
+      expect(getMissingOtelSettings(true)).toEqual([OTEL_DB_SPAN_EXPORTER_SETTING, AGENT_HOST_OTEL_DB_SPAN_EXPORTER_SETTING]);
     });
   });
 });

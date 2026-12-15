@@ -100,7 +100,8 @@ export class PricingEngine {
     let bestLength = 0;
     for (const [key, pricing] of this.pricing) {
       if ((normalized.startsWith(key) || dashed.startsWith(key)) && key.length > bestLength) {
-        bestMatch = pricing;
+        const identifier = normalized.startsWith(key) ? normalized : dashed;
+        bestMatch = markIfNewerVersion(pricing, identifier.slice(key.length));
         bestLength = key.length;
       }
     }
@@ -109,7 +110,8 @@ export class PricingEngine {
     if (!bestMatch) {
       for (const [key, pricing] of this.pricing) {
         if ((normalized.includes(key) || dashed.includes(key)) && key.length > bestLength) {
-          bestMatch = pricing;
+          const identifier = normalized.includes(key) ? normalized : dashed;
+          bestMatch = markIfNewerVersion(pricing, identifier.slice(identifier.indexOf(key) + key.length));
           bestLength = key.length;
         }
       }
@@ -170,6 +172,16 @@ export class PricingEngine {
   getKnownModels(): string[] {
     return Array.from(this.pricing.keys());
   }
+}
+
+/**
+ * A matched key followed by another short version component (e.g. `-6` in
+ * `claude-opus-5-6` matched by `claude-opus-5`) means a newer model priced off
+ * its predecessor, so the rates are only an estimate. Date stamps (`-0613`,
+ * `-20251101`) and variant words (`-mini`, `-1m`) are not version components.
+ */
+function markIfNewerVersion(pricing: ModelPricing, suffix: string): ModelPricing {
+  return /^[.-]\d{1,2}(?=$|[.-])/.test(suffix) ? { ...pricing, estimated: true } : pricing;
 }
 
 /** Count how many leading dash-delimited segments two models share. */

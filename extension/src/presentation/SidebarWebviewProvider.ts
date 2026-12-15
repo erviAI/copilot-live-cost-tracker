@@ -926,9 +926,19 @@ export class SidebarWebviewProvider implements vscode.WebviewViewProvider, vscod
       return statRow('Compaction (/compact)', formatCost(c.totalCost) + ' (' + c.calls + ')' + badge);
     }
 
+    function renderReportedRow(period) {
+      var r = period.reported;
+      if (!r) { return ''; }
+      var title = 'AI credits Copilot recorded for these calls, at $0.01 per credit.' +
+        (r.partial ? ' Some calls carried no credit figure, so this understates the actual charge.' : '');
+      return statRow('Copilot reported', '<span title="' + escapeHtml(title) + '">' + formatCost(r.cost) +
+        (r.partial ? ' <span class="est-badge">partial</span>' : '') + '</span>');
+    }
+
     function renderCostCard(period, level) {
       const colorClass = level === 'limit' ? 'cost-red' : level === 'warning' ? 'cost-yellow' : 'cost-green';
       return '<div class="cost-large ' + colorClass + '"' + costTitle(period.totalCost) + '>' + formatCost(period.totalCost) + '</div>' +
+        renderReportedRow(period) +
         statRow('Model Turns', period.modelTurns) +
         statRow('Input Tokens', formatTokens(period.inputTokens)) +
         statRow('Output Tokens', formatTokens(period.outputTokens)) +
@@ -1037,7 +1047,11 @@ export class SidebarWebviewProvider implements vscode.WebviewViewProvider, vscod
           '<li class="session-item" data-session-id="' + escapeHtml(s.sessionId) + '">' +
           '<div class="session-header">' +
           '<div class="session-info"><div class="session-title">' +
-          '<span class="chevron">&#9654;</span> ' + escapeHtml(s.title) + '</div><div class="session-meta">' +
+          '<span class="chevron">&#9654;</span> ' +
+          (s.source === 'harness'
+            ? '<span class="origin-badge" title="Copilot harness session (VS Code Agents view)">harness</span> '
+            : '<span class="origin-badge" title="Local Copilot Chat session (VS Code chat panel)">local</span> ') +
+          escapeHtml(s.title) + '</div><div class="session-meta">' +
           (s.workspace ? '<span class="session-repo">' + escapeHtml(s.workspace) + '</span> \\u00b7 ' : '') +
           (s.model ? escapeHtml(shortModel(s.model)) + ' \\u00b7 ' : '') + s.modelTurns + ' requests \\u00b7 ' + timeAgo(s.endedAt) +
           '</div></div><span class="session-cost"' + costTitle(s.totalCost) + '>' + formatCost(s.totalCost) + '</span></div>' +
@@ -1175,7 +1189,7 @@ export class SidebarWebviewProvider implements vscode.WebviewViewProvider, vscod
 
       // Per-model breakdown
       html += '<div class="detail-section"><div class="detail-section-title">LLM Requests by Model (' + data.totalLlmCalls + ' total)</div>';
-      html += '<table class="detail-table"><tr><th>Model</th><th class="num">Requests</th><th class="num">Cost</th><th class="num">In</th><th class="num">Out</th><th class="num">Cache R</th><th class="num">Cache W</th><th class="num">Hit%</th><th class="num">tok/s</th></tr>';
+      html += '<table class="detail-table"><tr><th>Model</th><th class="num">Requests</th><th class="num">Cost</th><th class="num">In</th><th class="num">Out</th><th class="num">Cache R</th><th class="num">Cache W</th><th class="num">Hit%</th><th class="num" title="Output tokens per second of call duration (includes time to first token and reasoning); calls during which a tool ran are excluded">tok/s</th></tr>';
       data.byModel.forEach(function(m) {
         html += '<tr><td>' + escapeHtml(shortModel(m.model)) + '</td>' +
           '<td class="num">' + m.calls + '</td>' +
@@ -1185,7 +1199,7 @@ export class SidebarWebviewProvider implements vscode.WebviewViewProvider, vscod
           '<td class="num">' + formatTokens(m.cachedTokens) + '</td>' +
           '<td class="num">' + formatTokens(m.cacheWriteTokens) + '</td>' +
           '<td class="num">' + m.cacheHitPct + '%</td>' +
-          '<td class="num">' + m.rateTokensPerSec + '</td></tr>';
+          '<td class="num">' + (m.rateTokensPerSec == null ? '—' : m.rateTokensPerSec) + '</td></tr>';
       });
       html += '</table></div>';
 
