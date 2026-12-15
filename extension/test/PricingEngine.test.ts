@@ -81,6 +81,24 @@ describe('PricingEngine', () => {
     });
   });
 
+  describe('newer version matched by an older key', () => {
+    const engine = new PricingEngine({
+      'test-model-5': { input: 3, output: 15, cached: 0.3 },
+    });
+
+    it.each(['test-model-5-6', 'test-model-5.6', 'test-model-5-6-preview'])('flags %s as estimated', model => {
+      const pricing = engine.resolve(model);
+      expect(pricing?.input).toBe(3);
+      expect(pricing?.estimated).toBe(true);
+    });
+
+    it.each(['test-model-5-mini', 'test-model-5-0613', 'test-model-5-20251101', 'test-model-5-1m'])('does not flag %s', model => {
+      const pricing = engine.resolve(model);
+      expect(pricing?.input).toBe(3);
+      expect(pricing?.estimated).toBeFalsy();
+    });
+  });
+
   describe('family fallback (estimated pricing)', () => {
     const engine = new PricingEngine({
       'test-family-2': { input: 3, output: 15, cached: 0.3, cacheWrite: 3.75 },

@@ -1,5 +1,5 @@
 import Chart from 'chart.js/auto';
-import type { DashboardData, BudgetState, BudgetThresholds, RangeSummary, RangePreset, RecentPrompt, SpanDetail, ToolCall, ToolUsageStat, SessionInfo, TurnCost, CompactionCall } from '../domain/models.js';
+import type { DashboardData, BudgetState, BudgetThresholds, RangeSummary, RangePreset, RecentPrompt, SpanDetail, ToolCall, ToolUsageStat, SessionInfo, TurnCost, CompactionCall, ReportedCost } from '../domain/models.js';
 import { avgDurationMs, sumToolUsage, totalToolCalls, totalToolCost } from '../domain/toolUsage.js';
 
 /** Minimal shape of the VS Code webview API we use. */
@@ -298,8 +298,8 @@ function setupChrome(): void {
 
 // --- KPI glossary (info-badge explainers) ---
 const GLOSSARY: Record<string, { title: string; text: string }> = {
-  today: { title: 'Today', text: 'Total estimated Copilot cost for requests made since local midnight.' },
-  thisWeek: { title: 'This Week', text: 'Total estimated cost over the last 7 calendar days, including today.' },
+  today: { title: 'Today', text: 'Total estimated Copilot cost for requests made since local midnight. When Copilot records AI credits for the calls, the amount it reported is shown alongside for comparison.' },
+  thisWeek: { title: 'This Week', text: 'Total estimated cost over the last 7 calendar days, including today. When Copilot records AI credits for the calls, the amount it reported is shown alongside for comparison.' },
   range: { title: 'Selected Range', text: 'Total estimated cost across the selected date window (7, 30, or 90 days).' },
   contextWeight: { title: 'Context Weight', text: 'Approximate size of the prompt sent to the model on the most recent turn (total input tokens, including any cached tokens). Indicates how heavy the conversation context currently is.' },
   inputFresh: { title: 'Input (fresh)', text: 'Newly sent prompt tokens that were not served from cache — billed at the full input rate.' },
@@ -388,6 +388,30 @@ function compactionNote(period: { compaction?: { totalCost: number } }): string 
   return period.compaction ? ' · incl. ' + formatCost(period.compaction.totalCost) + ' /compact' : '';
 }
 
+/** Trailing note with the cost Copilot itself reported, when it reported any. */
+function reportedNote(reported: ReportedCost | undefined): string {
+  if (!reported) return '';
+  return ' · <span title="' + escapeHtml(reportedTitle(reported)) + '">' + escapeHtml(reportedLabel(reported)) + '</span>';
+}
+
+function reportedLabel(reported: ReportedCost): string {
+  return 'Copilot reported ' + formatCost(reported.cost) + (reported.partial ? ' (partial)' : '');
+}
+
+function reportedTitle(reported: ReportedCost): string {
+  return 'AI credits Copilot recorded for these calls, at $0.01 per credit.' +
+    (reported.partial ? ' Some calls carried no credit figure, so this understates the actual charge.' : '');
+}
+
+/** Models whose cost came from rates inferred from a related model. */
+function estimatedModels(): Set<string> {
+  const models = new Set<string>();
+  for (const m of [...(data?.today.byModel ?? []), ...(data?.thisWeek.byModel ?? [])]) {
+    if (m.estimated) models.add(m.model);
+  }
+  return models;
+}
+
 function renderCost(panel: HTMLElement): void {
   if (!data) return;
   const d = data;
@@ -396,8 +420,8 @@ function renderCost(panel: HTMLElement): void {
 
   const costCards =
     '<div class="cards">' +
-      statCard('Today', formatCost(d.today.totalCost), d.today.modelTurns + ' turns' + convert(d.today.totalCost) + compactionNote(d.today), 'today') +
-      statCard('This Week', formatCost(d.thisWeek.totalCost), d.thisWeek.modelTurns + ' turns' + compactionNote(d.thisWeek), 'thisWeek') +
+      statCard('Today', formatCost(d.today.totalCost), d.today.modelTurns + ' turns' + convert(d.today.totalCost) + compactionNote(d.today) + reportedNote(d.today.reported), 'today') +
+      statCard('This Week', formatCost(d.thisWeek.totalCost), d.thisWeek.modelTurns + ' turns' + compactionNote(d.thisWeek) + reportedNote(d.thisWeek.reported), 'thisWeek') +
       statCard(RANGE_LABELS[selectedRange], rangeCost, r ? r.modelTurns + ' turns' : '', 'range') +
       statCard('Context Weight', formatTokens(d.currentSession.contextWeightTokens), 'latest turn', 'contextWeight') +
     '</div>';
@@ -736,7 +760,7 @@ function renderSessionGroup(g: SessionGroup): string {
     '<td class="prompts-label session-expand-cell">' +
       '<span class="section-chevron">' + chevron + '</span>' +
       countLabel + '</td>' +
-    '<td class="num">' + formatCost(agg.cost) + '</td>' +
+    '<td class="num"' + (g.info?.reported ? ' title="' + escapeHtml(reportedLabel(g.info.reported)) + '"' : '') + '>' + formatCost(agg.cost) + '</td>' +
     '<td class="num">' + agg.reqs + '</td>' +
     '<td class="num">' + sessionToolCalls(g) + '</td>' +
     '<td class="num">' + tokensWithAverage(agg.input, agg.reqs) + '</td>' +
@@ -955,9 +979,8 @@ function renderTextPanel(title: string, text: string, key: string, defaultCollap
     '</div>';
 }
 
-function tokensPerSec(outputTokens: number, durationMs: number): string {
-  if (durationMs <= 0) return '—';
-  return Math.round(outputTokens / (durationMs / 1000)) + '/s';
+function tokensPerSec(rate: number | null | undefined): string {
+  return rate == null ? '—' : rate + '/s';
 }
 
 /** Total tool/function calls nested under a list of model calls. */
@@ -1000,7 +1023,7 @@ function renderSpansTable(spans: SpanDetail[]): string {
       '<td class="num">' + formatTokens(sp.cacheWriteTokens) + '</td>' +
       '<td class="num">' + formatTokens(sp.reasoningTokens) + '</td>' +
       '<td class="num">' + formatTokens(sp.outputTokens) + '</td>' +
-      '<td class="num">' + tokensPerSec(sp.outputTokens, sp.durationMs) + '</td>' +
+      '<td class="num">' + tokensPerSec(sp.tokensPerSec) + '</td>' +
       '<td class="num">' + formatCost(sp.totalCost) + '</td>' +
       '<td class="num">' + Math.round(sp.durationMs) + 'ms</td>' +
       '</tr>';
@@ -1023,7 +1046,7 @@ function renderSpansTable(spans: SpanDetail[]): string {
     '<th class="num" title="Tokens written to the prompt cache">Cache Write</th>' +
     '<th class="num" title="Reasoning tokens generated (reasoning models)">Reasoning</th>' +
     '<th class="num">Out</th>' +
-    '<th class="num" title="Output tokens per second">Tok/s</th>' +
+    '<th class="num" title="Output tokens per second of call duration (includes time to first token and reasoning). Blank when a tool ran during the call.">Tok/s</th>' +
     '<th class="num">Cost</th>' +
     '<th class="num" title="Call duration">Dur</th></tr></thead>' +
     '<tbody>' + rows + '</tbody></table>';
@@ -1039,7 +1062,7 @@ function renderModalBody(turn: RecentPrompt): void {
   const scroll = body.scrollTop;
   body.innerHTML =
     '<div class="detail-summary">' + turn.llmCalls + ' LLM call(s) · ' + countTurnTools(turn) + ' tool call(s) · ' +
-      formatCost(turn.totalCost) + ' · ' +
+      formatCost(turn.totalCost) + reportedNote(turn.reported) + ' · ' +
       formatTokens(turn.inputTokens) + ' in / ' + formatTokens(turn.outputTokens) + ' out · ' +
       cacheHitPct(turn.inputTokens, turn.cachedTokens) + ' cache hit</div>' +
     renderToolUsageSection(turn.byTool, 'Tool usage', 'prompt:' + turn.traceId) +
@@ -1058,7 +1081,7 @@ function renderSessionModalBody(group: SessionGroup): void {
   const scroll = body.scrollTop;
   const sessionTools = group.items.reduce((n, { turn }) => n + countTurnTools(turn), 0);
   let html = '<div class="detail-summary">' + promptCountLabel(agg.count, agg.autoCount) + ' · ' +
-    agg.reqs + ' LLM call(s) · ' + sessionTools + ' tool call(s) · ' + formatCost(agg.cost) + ' · ' +
+    agg.reqs + ' LLM call(s) · ' + sessionTools + ' tool call(s) · ' + formatCost(agg.cost) + reportedNote(group.info?.reported) + ' · ' +
     formatTokens(agg.input) + ' in / ' + formatTokens(agg.output) + ' out · ' +
     'Avg / call: ' + formatAverageTokens(agg.input, agg.reqs) + ' in / ' + formatAverageTokens(agg.output, agg.reqs) + ' out · ' +
     cacheHitPct(agg.input, agg.cached) + ' cache hit</div>' +
@@ -1218,9 +1241,12 @@ function renderModels(panel: HTMLElement): void {
     panel.innerHTML = '<div class="empty">No model usage in this range yet.</div>';
     return;
   }
+  const estimated = estimatedModels();
   const rows = source.map((m, i) =>
     `<div class="model-row"><span class="dot" style="background:${PALETTE[i % PALETTE.length]}"></span>` +
-    `<span class="model-name">${shortModel(m.model)}</span>` +
+    `<span class="model-name">${shortModel(m.model)}` +
+    (estimated.has(m.model) ? ' <span class="origin-badge" title="Estimated pricing: rates borrowed from a related model until official pricing is known">~est</span>' : '') +
+    '</span>' +
     `<span class="model-cost">${formatCost(m.totalCost)}</span></div>`).join('');
   panel.innerHTML =
     '<div class="chart-wrap small"><canvas id="c-models"></canvas></div>' +

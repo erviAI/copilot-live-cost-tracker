@@ -80,19 +80,26 @@ afterEach(() => {
 describe('AgentTracesRepository.forAgentHost', () => {
   it('attributes harness spans to their conversation id and reads cache-write tokens', async () => {
     const now = Date.now();
-    writeHarnessTraces(db => insertChat(db, 'span-1', 'sdk-session', now - 5000));
+    writeHarnessTraces(db => {
+      insertChat(db, 'span-1', 'sdk-session', now - 5000);
+      db.prepare(`INSERT INTO span_attributes VALUES ('span-1', 'github.copilot.nano_aiu', '2500000000')`).run();
+      insertChat(db, 'span-2', 'sdk-session', now - 4000);
+      db.prepare(`INSERT INTO span_attributes VALUES ('span-2', 'copilot_chat.copilot_usage_nano_aiu', '0')`).run();
+      insertChat(db, 'span-3', 'sdk-session', now - 3000);
+    });
     const repo = AgentTracesRepository.forAgentHost(userDir);
 
     const spans = await repo.getSpansSince(now - 60_000);
     repo.dispose();
 
-    expect(spans).toHaveLength(1);
+    expect(spans).toHaveLength(3);
     expect(spans[0]).toMatchObject({
       chatSessionId: 'sdk-session',
       traceId: 'interaction-1',
       cacheWriteTokens: 3000,
       source: 'harness',
     });
+    expect(spans.map(s => s.reportedNanoAiu)).toEqual([2_500_000_000, 0, null]);
   });
 
   it('splits a session-wide trace into one priced turn per prompt, with its text', async () => {

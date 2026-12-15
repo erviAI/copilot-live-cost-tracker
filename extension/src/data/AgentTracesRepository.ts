@@ -73,7 +73,8 @@ function spanSelectSql(ids: IdColumns): string {
     s.status_code AS statusCode,
     s.status_message AS statusMessage,
     s.tool_name AS toolName,
-    CAST(mpt.value AS INTEGER) AS maxPromptTokens${ids.extraSelect}
+    CAST(mpt.value AS INTEGER) AS maxPromptTokens,
+    CAST(COALESCE(aiu.value, caiu.value) AS INTEGER) AS reportedNanoAiu${ids.extraSelect}
   FROM spans s
   LEFT JOIN span_attributes a
     ON a.span_id = s.span_id
@@ -81,6 +82,12 @@ function spanSelectSql(ids: IdColumns): string {
   LEFT JOIN span_attributes aw
     ON aw.span_id = s.span_id
     AND aw.key = 'gen_ai.usage.cache_write.input_tokens'
+  LEFT JOIN span_attributes aiu
+    ON aiu.span_id = s.span_id
+    AND aiu.key = 'github.copilot.nano_aiu'
+  LEFT JOIN span_attributes caiu
+    ON caiu.span_id = s.span_id
+    AND caiu.key = 'copilot_chat.copilot_usage_nano_aiu'
   LEFT JOIN span_attributes mpt
     ON mpt.span_id = s.span_id
     AND mpt.key = 'copilot_chat.request.max_prompt_tokens'${ids.joins}
