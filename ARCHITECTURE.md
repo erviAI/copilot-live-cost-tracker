@@ -82,6 +82,43 @@ correct location is found across OSes and product flavours (Stable, Insiders,
 VSCodium, portable). Session ids that flow into filesystem paths are validated
 by `data/identifiers.ts` to prevent path traversal.
 
+## Token story
+
+A harness session's modal shows a per-call chart built from its
+`events.jsonl`, separate from the span pipeline above.
+
+- `domain/SessionTimelineBuilder.ts` turns log events into a `SessionTimeline`
+  (`domain/sessionTimeline.ts`). It takes one event at a time and has no I/O.
+- `data/HarnessTimelineRepository.ts` keeps a builder per session (a small
+  LRU) and reads only the bytes appended since the last request.
+- `presentation/DashboardPanel.ts` answers the webview's `sessionTimeline`
+  request. It replies `unchanged` when the webview already has the current
+  signature.
+- `webview/sessionStory/`:
+  - `layout.ts` holds the pure geometry and is unit-tested.
+  - `render.ts` draws the SVG and its tooltips as strings.
+  - `interactions.ts` is one delegated hover and click handler.
+
+Accounting rules, all in integer nano-AIU (USD = nano × 1e‑11):
+
+- **Calls.** One call per main-agent `session.usage_record`, deduplicated on
+  `accounting.usageId`. Records whose event carries an `agentId` are subagent calls.
+  Their cost, like a compaction's, is added to the next main call; cost after
+  the last main call is *pending* and still counted in the total.
+- **Forks.** Calls before the last `session.info` "Forked from…" event are
+  copies of the parent's. They are drawn on request and left out of every total.
+- **Outside cost.** When Copilot's running total (`session.usage_checkpoint`)
+  is above the logged calls, the difference is counted as *cost outside the
+  log*. The total then follows Copilot's own figure.
+- **Cache expiry.** A call starts after the previous call's
+  `cacheExpiresAt`. Its extra cost is estimated from the prefix written again.
+- **Mode switch verdict.** Judged on the first call after the switch:
+  - *expired* when the cache had expired;
+  - *rebuilt* when Copilot rebuilt the prompt at the switch
+    (`instruction.update_delivery` `fullRebuild`, or `instruction.update`
+    `mode-state`) and under 80 % of the previous input was read from cache;
+  - *kept* otherwise.
+
 ## Testing
 
 Unit tests use [Vitest](https://vitest.dev). `vitest.config.ts` aliases the

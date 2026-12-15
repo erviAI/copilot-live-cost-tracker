@@ -24,6 +24,23 @@ export function isIgnoredAgent(span: Span): boolean {
 }
 
 /**
+ * Harness sessions for which Copilot reported exactly 0 AI credits on every
+ * call. The Agent Host's background helpers (one free `gpt-4o-mini` call, e.g.
+ * for a title) all fit; a session that cost anything, or carried no credit
+ * figure, never does.
+ */
+export function freeHarnessSessionIds(spans: Span[]): string[] {
+  const free = new Map<string, boolean>();
+  for (const span of spans) {
+    if (span.source !== 'harness') continue;
+    const id = span.chatSessionId ?? span.conversationId;
+    if (!id) continue;
+    free.set(id, (free.get(id) ?? true) && span.reportedNanoAiu === 0);
+  }
+  return [...free].filter(([, isFree]) => isFree).map(([id]) => id);
+}
+
+/**
  * Agent name fragment identifying a conversation-compaction call — the model
  * request Copilot issues for `/compact` (and automatically when a conversation
  * outgrows the context window).

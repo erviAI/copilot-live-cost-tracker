@@ -36,3 +36,36 @@ describe('CostTrackingService.getSessionTurns', () => {
     service.dispose();
   });
 });
+
+describe('CostTrackingService helper sessions', () => {
+  const now = Date.now();
+  const harness = (id: string, nano: number, model: string): Span => ({
+    ...span, spanId: id, traceId: id, chatSessionId: id, conversationId: id, responseModel: model,
+    startTimeMs: now - 1000, endTimeMs: now - 500, source: 'harness', reportedNanoAiu: nano,
+  });
+  const spans = [harness('real', 5_000_000, 'claude-opus-4-5'), harness('helper', 0, 'gpt-4o-mini')];
+
+  async function poll(show: boolean) {
+    const spanRepo = { isAvailable: async () => true, getSpansSince: async () => spans } as unknown as ISpanRepository;
+    const titles = { invalidateCache: () => {}, getAllTitles: async () => new Map(), getAllWorkspaces: async () => new Map() };
+    const service = new CostTrackingService(
+      spanRepo, titles as unknown as ISessionTitleResolver, new Aggregator(new CostCalculator(new PricingEngine())), () => 10);
+    service.setHelperSessionFilter({ hasSessionLog: async id => id === 'real' }, () => show);
+    await service.refresh();
+    const data = service.getLastData()!;
+    service.dispose();
+    return data;
+  }
+
+  it('leaves free harness sessions without a chat log out of session lists, not totals', async () => {
+    const data = await poll(false);
+    expect(data.recentSessions.map(s => s.sessionId)).toEqual(['real']);
+    expect(data.currentSession.sessionId).toBe('real');
+    expect(data.today.byModel.map(m => m.model)).toContain('gpt-4o-mini');
+  });
+
+  it('lists them when the setting asks to', async () => {
+    const data = await poll(true);
+    expect(data.recentSessions.map(s => s.sessionId).sort()).toEqual(['helper', 'real']);
+  });
+});

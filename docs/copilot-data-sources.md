@@ -209,7 +209,7 @@ Used by the existing `summarize-session` skill in this repo. Useful when you wan
 
 ---
 
-## 5. CLI `events.jsonl`  *(Copilot CLI sessions)*
+## 5. CLI `events.jsonl`  *(Copilot CLI and harness sessions)*
 
 **Location**
 
@@ -217,16 +217,25 @@ Used by the existing `summarize-session` skill in this repo. Useful when you wan
 %USERPROFILE%\.copilot\session-state\<sessionId>\events.jsonl
 ```
 
-**Producer:** `copilot-agent` (the standalone CLI).
+**Producer:** `copilot-agent`: the standalone CLI and the Copilot harness (Agent Host).
 
-**No token counts.** Records structural events:
+Records structural events:
 
 - `session.start`, `session.model_change`, `session.mode_changed`, `session.task_complete`, `session.context_changed`
 - `user.message`
 - `assistant.turn_start`, `assistant.message`, `assistant.turn_end`
 - `tool.execution_start`, `tool.execution_complete`
 
-Used by the `summarize-cli-session` skill.
+Newer logs also carry usage. The tracker's token story reads these events:
+
+- `session.usage_record`: one model call with tokens, the AI credits charged (`accounting`), `cacheExpiresAt` and `maxPromptTokens`. Subagent calls have an `agentId` on the event.
+- `session.usage_checkpoint`: Copilot's running total for the session.
+- `session.compaction_start` and `session.compaction_complete`
+- `subagent.started`, `subagent.completed` and `subagent.failed`
+- `instruction.update_delivery` (`fullRebuild`) and `instruction.update` (`mode-state`)
+- `session.info` (`Forked from…`)
+
+Used by the `summarize-cli-session` skill and the tracker's token story (`extension/src/domain/SessionTimelineBuilder.ts`).
 
 ---
 
@@ -246,7 +255,7 @@ flowchart LR
 ```
 
 - Every VS Code Chat turn produces spans in `agent-traces.db` and a turn row in `session-store.db`; if debug logging is on, the same data also lands in `main.jsonl`.
-- CLI sessions are **isolated**: only `events.jsonl`, no SQLite, no tokens.
+- CLI sessions are **isolated**: only `events.jsonl`, no SQLite. Newer logs carry per-call usage (`session.usage_record`).
 
 ## Operational notes
 

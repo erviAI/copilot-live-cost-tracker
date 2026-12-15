@@ -1,6 +1,12 @@
 import Chart from 'chart.js/auto';
 import type { DashboardData, BudgetState, BudgetThresholds, RangeSummary, RangePreset, RecentPrompt, SpanDetail, ToolCall, ToolUsageStat, SessionInfo, TurnCost, CompactionCall, ReportedCost } from '../domain/models.js';
 import { avgDurationMs, sumToolUsage, totalToolCalls, totalToolCost } from '../domain/toolUsage.js';
+import { escapeHtml, formatCost, formatTokens, shortModel } from './format.js';
+import type { SessionTimeline, TimelineCall } from '../domain/sessionTimeline.js';
+import { renderStory } from './sessionStory/render.js';
+import { ensureStoryStyles } from './sessionStory/styles.js';
+import { installStoryInteractions, type ZoomAnchor } from './sessionStory/interactions.js';
+import { anchoredScroll } from './sessionStory/layout.js';
 
 /** Minimal shape of the VS Code webview API we use. */
 interface VsCodeApi {
@@ -38,7 +44,14 @@ interface CompactionSummaryMessage {
   spanId: string;
   summary: string | null;
 }
-type InboundMessage = UpdateMessage | RangeMessage | SessionTurnsMessage | OpenSessionModalMessage | CompactionSummaryMessage;
+interface SessionTimelineMessage {
+  type: 'sessionTimeline';
+  sessionId: string;
+  timeline: SessionTimeline | null;
+  /** The timeline equals the signature the webview sent; nothing new to draw. */
+  unchanged?: boolean;
+}
+type InboundMessage = UpdateMessage | RangeMessage | SessionTurnsMessage | OpenSessionModalMessage | CompactionSummaryMessage | SessionTimelineMessage;
 
 const vscode = acquireVsCodeApi();
 
@@ -95,6 +108,18 @@ const compactionSummaries: Record<string, string | 'loading' | null> = {};
 const sessionModalTurnCollapsed: Record<string, boolean> = {};
 /** Pending session modal request (from the sidebar) awaiting per-session turn data. */
 let pendingSessionModal: { sessionId: string; traceId?: string } | null = null;
+/** Token story per session: null when the session has none (not a harness session, no calls). */
+const sessionTimelines: Record<string, SessionTimeline | null> = {};
+/** Sessions with a timeline request in flight, so the 1 s poll does not pile them up. */
+const timelineRequested = new Set<string>();
+/** Forked sessions whose story also draws the parent's calls. */
+const storyShowParent: Record<string, boolean> = {};
+/** Chart zoom per session; absent or 1 fits the whole session to the modal. */
+const storyZoom: Record<string, number> = {};
+/** Where the next render should centre a zoom that was just applied. */
+let storyZoomAnchor: (ZoomAnchor & { sessionId: string }) | null = null;
+/** Last rendered story, reused while its timeline, width, zoom and fork toggle are unchanged. */
+let storyHtmlCache: { key: string; html: string } | null = null;
 /** Last-rendered fingerprints; used to skip redundant re-renders so an open tool
  * args/result panel keeps its scroll position and text selection. */
 let lastTableSig = '';
@@ -103,24 +128,12 @@ let lastModalSig = '';
 const charts: Record<string, Chart> = {};
 
 // --- Formatting helpers ---
-function formatCost(cost: number): string {
-  if (cost > 0 && cost < 0.001) return '< $0.001';
-  return `$${cost.toFixed(3)}`;
-}
-function formatTokens(count: number): string {
-  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
-  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}K`;
-  return `${count}`;
-}
 function formatAverageTokens(total: number, calls: number): string {
   return calls > 0 ? formatTokens(Math.round(total / calls)) : '—';
 }
 /** Table cell: total tokens, with the per-LLM-call average in parentheses. */
 function tokensWithAverage(total: number, calls: number): string {
   return formatTokens(total) + ' <span class="tokens-avg">(' + formatAverageTokens(total, calls) + ')</span>';
-}
-function shortModel(model: string): string {
-  return model.length > 28 ? model.slice(0, 27) + '…' : model;
 }
 function cssVar(name: string): string {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -156,8 +169,25 @@ window.addEventListener('message', (event: MessageEvent<InboundMessage>) => {
   } else if (msg.type === 'compactionSummary') {
     compactionSummaries[msg.spanId] = msg.summary;
     if (activeTab === 'activity') renderActiveTab();
+  } else if (msg.type === 'sessionTimeline') {
+    timelineRequested.delete(msg.sessionId);
+    if (msg.unchanged) return;
+    sessionTimelines[msg.sessionId] = msg.timeline;
+    maybeRefreshOpenModal();
   }
 });
+
+/**
+ * Ask for a session's token story. Only harness sessions have one; sessions
+ * not in the current data are asked too, and the host answers null.
+ */
+function requestSessionTimeline(sessionId: string): void {
+  if (timelineRequested.has(sessionId)) return;
+  const info = sessionInfoFor(sessionId);
+  if (info && info.source !== 'harness') return;
+  timelineRequested.add(sessionId);
+  vscode.postMessage({ command: 'sessionTimeline', sessionId, known: sessionTimelines[sessionId]?.signature ?? null });
+}
 
 function requestCompactionSummary(spanId: string): void {
   if (compactionSummaries[spanId] !== undefined) return;
@@ -315,6 +345,7 @@ const GLOSSARY: Record<string, { title: string; text: string }> = {
   reqs: { title: 'Reqs', text: 'Number of model (LLM) calls made while handling this prompt.' },
   hitPct: { title: 'Hit %', text: 'Share of input tokens served from cache (Cache Read ÷ total input). Higher is cheaper.' },
   compaction: { title: 'Context Compaction', text: 'Model calls Copilot makes to summarise a conversation that has outgrown the context window — what /compact triggers manually. They are billed like any other call and are counted in the period totals. Copilot emits most of them without a chat session id, so they cannot appear in the prompt table above; that is why a period total can exceed the sum of its sessions. Click a row to read the summary that was produced.' },
+  tokenStory: { title: 'Token Story', text: "Every model call of this Copilot harness session, read from its events.jsonl log. Each bar is the prompt sent on one call, split into cache read, cache write and uncached input; the line is the running cost. Mode and model switches, compactions, subagents and cache expiries are marked, and the lower strip shows the gap since the previous request against the prompt cache's lifetime. \"Where the money went\" (below the chart) splits the cost by token type, and \"Why the cache was written\" says why each call wrote to the cache. Agent calls exclude compaction summaries, and prompts exclude messages sent while a turn was running; both are shown separately. Costs are the AI credits Copilot reported, at $0.01 per credit, so the total can be higher than \"Copilot reported\" above when the trace database has already dropped the session's early calls. A forked session counts only its own calls. Click a bar to open its prompt." },
 };
 
 function infoBadge(key: string): string {
@@ -477,6 +508,10 @@ function toggleSection(id: string): void {
     const chevron = head.querySelector('.section-chevron');
     if (chevron) chevron.textContent = collapsed[id] ? '▸' : '▾';
   }
+  if (id === 'story') {
+    renderOpenModal();
+    return;
+  }
   if (id === 'history') {
     if (collapsed[id]) {
       destroyChart('c-cost');
@@ -514,15 +549,6 @@ function toggleInfoPopover(badge: HTMLElement): void {
   const left = Math.max(8, Math.min(rect.left + window.scrollX, window.innerWidth - pop.offsetWidth - 12));
   pop.style.top = top + 'px';
   pop.style.left = left + 'px';
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 }
 
 function cacheHitPct(inputTokens: number, cachedTokens: number): string {
@@ -593,6 +619,7 @@ function refreshOpenSessionData(): void {
   if (ms) ids.add(ms);
   for (const id of expandedSessions) ids.add(id);
   for (const id of ids) requestSessionTurns(id, true, id === ms);
+  if (openModalSessionId) requestSessionTimeline(openModalSessionId);
 }
 
 /** Handle freshly-loaded session detail: open a pending modal, then refresh the
@@ -651,7 +678,8 @@ function modalSig(): string {
   if (openModalSessionId) {
     const turns = sessionTurns[openModalSessionId];
     if (!Array.isArray(turns)) return 'loading';
-    return turns.map(turnSig).join(';');
+    const story = sessionTimelines[openModalSessionId];
+    return turns.map(turnSig).join(';') + '#' + (story ? story.signature + (storyShowParent[openModalSessionId] ? 'P' : '') : String(story));
   }
   return '';
 }
@@ -1085,6 +1113,7 @@ function renderSessionModalBody(group: SessionGroup): void {
     formatTokens(agg.input) + ' in / ' + formatTokens(agg.output) + ' out · ' +
     'Avg / call: ' + formatAverageTokens(agg.input, agg.reqs) + ' in / ' + formatAverageTokens(agg.output, agg.reqs) + ' out · ' +
     cacheHitPct(agg.input, agg.cached) + ' cache hit</div>' +
+    renderStorySection(group.sessionId, body) +
     renderToolUsageSection(sumToolUsage(group.items.map(({ turn }) => turn.byTool)), 'Tool usage', 'session:' + group.sessionId) +
     '<div class="session-prompts">';
   for (const { turn } of group.items) {
@@ -1107,8 +1136,82 @@ function renderSessionModalBody(group: SessionGroup): void {
     '</div>';
   }
   html += '</div>';
+  const storyScroll = captureStoryScroll(body);
   body.innerHTML = html;
   body.scrollTop = scroll;
+  restoreStoryScroll(body, group.sessionId, storyScroll);
+}
+
+interface StoryScroll { sessionId: string; left: number; atEnd: boolean }
+
+function captureStoryScroll(body: HTMLElement): StoryScroll | null {
+  const el = body.querySelector<HTMLElement>('.story-scroll');
+  if (!el?.dataset.storyScroll) return null;
+  return { sessionId: el.dataset.storyScroll, left: el.scrollLeft, atEnd: el.scrollLeft + el.clientWidth >= el.scrollWidth - 2 };
+}
+
+/**
+ * A zoomed chart keeps its place across re-renders: a fresh zoom centres on its
+ * anchor, a refresh keeps the scroll offset, and a chart that was at the end
+ * (or newly opened) stays at the newest calls.
+ */
+function restoreStoryScroll(body: HTMLElement, sessionId: string, prev: StoryScroll | null): void {
+  const anchor = storyZoomAnchor?.sessionId === sessionId ? storyZoomAnchor : null;
+  storyZoomAnchor = null;
+  const el = body.querySelector<HTMLElement>('.story-scroll');
+  const svg = el?.querySelector<SVGSVGElement>('svg.story-svg');
+  if (!el || !svg) return;
+  if (anchor) {
+    el.scrollLeft = anchoredScroll(Number(svg.dataset.x0), Number(svg.dataset.bw) * Number(svg.dataset.n), anchor.fraction, anchor.viewX);
+  } else if (prev?.sessionId === sessionId && !prev.atEnd) {
+    el.scrollLeft = prev.left;
+  } else {
+    el.scrollLeft = el.scrollWidth;
+  }
+}
+
+/**
+ * The collapsible "Token story" section for a session, or nothing when the
+ * session has no timeline. The chart is drawn at the modal's pixel width.
+ */
+function renderStorySection(sessionId: string, body: HTMLElement): string {
+  const t = sessionTimelines[sessionId];
+  if (!t) return '';
+  let inner = '';
+  if (!collapsed.story) {
+    const width = Math.max(520, body.clientWidth - 34);
+    const showParent = !!storyShowParent[sessionId];
+    const zoom = storyZoom[sessionId] ?? 1;
+    const key = t.signature + '|' + width + '|' + showParent + '|' + zoom;
+    if (storyHtmlCache?.key !== key) storyHtmlCache = { key, html: renderStory(t, width, showParent, zoom) };
+    inner = storyHtmlCache.html;
+  }
+  return section('story', 'Token story', 'tokenStory', '<div class="story">' + inner + '</div>');
+}
+
+/** Clicked bar: expand the prompt it answers and scroll to it. */
+function jumpToStoryCall(sessionId: string, call: TimelineCall): void {
+  if (openModalSessionId !== sessionId || !call.turnId) return;
+  sessionModalTurnCollapsed[call.turnId] = false;
+  renderOpenModal();
+  const head = document.querySelector(`.session-prompt-head[data-session-turn="${CSS.escape(call.turnId)}"]`);
+  const row = head?.parentElement;
+  if (!row) return;
+  row.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  row.classList.add('story-flash');
+  setTimeout(() => row.classList.remove('story-flash'), 1600);
+}
+
+function toggleStoryParent(sessionId: string): void {
+  storyShowParent[sessionId] = !storyShowParent[sessionId];
+  renderOpenModal();
+}
+
+function zoomStory(sessionId: string, zoom: number, anchor: ZoomAnchor): void {
+  if (openModalSessionId !== sessionId) return;
+  storyZoom[sessionId] = zoom;
+  storyZoomAnchor = { sessionId, ...anchor };
+  renderOpenModal();
 }
 
 /** A prompt's own tool breakdown inside the session modal; collapsed by default. */
@@ -1175,6 +1278,7 @@ function startModalPolling(): void {
   modalPollTimer = setInterval(() => {
     const id = openModalSession();
     if (id) requestSessionTurns(id, true, true);
+    if (openModalSessionId) requestSessionTimeline(openModalSessionId);
   }, MODAL_POLL_MS);
 }
 
@@ -1209,6 +1313,7 @@ function openSessionModal(sessionId: string, expandTraceId?: string): void {
   openPromptSessionId = null;
   openModalSessionId = sessionId;
   if (expandTraceId) sessionModalTurnCollapsed[expandTraceId] = false;
+  requestSessionTimeline(sessionId);
   if (sessionLoaded(sessionId)) {
     const group = sessionGroupById(sessionId);
     if (group) renderSessionModalBody(group);
@@ -1462,4 +1567,18 @@ function baseChartOptions(prefix: string): Chart['options'] {
 
 // --- Boot ---
 setupChrome();
+ensureStoryStyles();
+installStoryInteractions({
+  timelineFor: (id) => sessionTimelines[id] ?? null,
+  onCallClick: jumpToStoryCall,
+  onToggleParent: toggleStoryParent,
+  onZoom: zoomStory,
+});
+let storyResizeTimer: ReturnType<typeof setTimeout> | undefined;
+window.addEventListener('resize', () => {
+  clearTimeout(storyResizeTimer);
+  storyResizeTimer = setTimeout(() => {
+    if (openModalSessionId && sessionTimelines[openModalSessionId] && !collapsed.story) renderOpenModal();
+  }, 150);
+});
 vscode.postMessage({ command: 'ready' });

@@ -6,6 +6,7 @@ import { AgentTracesRepository } from './data/AgentTracesRepository.js';
 import { CompositeSpanRepository } from './data/CompositeSpanRepository.js';
 import { CompositeTitleResolver, CompositeTurnTextProvider } from './data/CompositeTitleResolver.js';
 import { HarnessSessionRepository } from './data/HarnessSessionRepository.js';
+import { HarnessTimelineRepository } from './data/HarnessTimelineRepository.js';
 import { DebugLogsRepository } from './data/DebugLogsRepository.js';
 import { StateRepository } from './data/StateRepository.js';
 import { disposeWorker } from './data/sqlite.js';
@@ -19,7 +20,7 @@ import { StatusBarController } from './presentation/StatusBarController.js';
 import { SidebarWebviewProvider } from './presentation/SidebarWebviewProvider.js';
 import { DashboardPanel } from './presentation/DashboardPanel.js';
 import { VsCodeNotifier } from './presentation/VsCodeNotifier.js';
-import { getPollingInterval, getBudgetThresholds, getPricingOverrides, getCostDataSource, getHistoryEnabled, getHistoryRetentionDays, getHistoryScrapeInterval, isAgentHostEnabled, getMissingOtelSettings, AGENT_HOST_OTEL_DB_SPAN_EXPORTER_SETTING } from './config.js';
+import { getPollingInterval, getBudgetThresholds, getPricingOverrides, getCostDataSource, getHistoryEnabled, getHistoryRetentionDays, getHistoryScrapeInterval, isAgentHostEnabled, areHelperSessionsShown, getMissingOtelSettings, AGENT_HOST_OTEL_DB_SPAN_EXPORTER_SETTING } from './config.js';
 import { createLogger } from './logger.js';
 
 let _trackingService: CostTrackingService | null = null;
@@ -38,6 +39,8 @@ export function activate(context: vscode.ExtensionContext): void {
   const harnessSpanRepo = AgentTracesRepository.forAgentHost(userDir);
   // Built-in Copilot Chat and Copilot harness traces, read as one source.
   const harnessSessions = new HarnessSessionRepository();
+  // Per-call token story of harness sessions, read from the same events.jsonl logs.
+  const harnessTimelines = new HarnessTimelineRepository();
   const spanRepo = new CompositeSpanRepository([
     { name: 'Copilot Chat', repo: chatSpanRepo, enabled: () => true },
     { name: 'Copilot harness', repo: harnessSpanRepo, enabled: isAgentHostEnabled, labels: harnessSessions },
@@ -77,6 +80,7 @@ export function activate(context: vscode.ExtensionContext): void {
     spanRepo // ...and compaction summaries, which only trace DBs record
   );
   _trackingService = trackingService;
+  trackingService.setHelperSessionFilter(harnessSessions, areHelperSessionsShown);
 
   const budgetService = new BudgetAlertService(getBudgetThresholds, new VsCodeNotifier());
 
@@ -132,6 +136,7 @@ export function activate(context: vscode.ExtensionContext): void {
       panel.setRangeSummaryHandler((preset) => trackingService.getRangeSummary(preset));
       panel.setSessionTurnsHandler((sessionId, withResponses) => trackingService.getSessionTurns(sessionId, withResponses));
       panel.setCompactionSummaryHandler((spanId) => trackingService.getCompactionSummary(spanId));
+      panel.setSessionTimelineHandler(async (sessionId) => isAgentHostEnabled() ? harnessTimelines.getSessionTimeline(sessionId) : null);
       const data = trackingService.getLastData();
       if (data) {
         panel.update(data, budgetService.evaluate(data));
@@ -166,7 +171,8 @@ export function activate(context: vscode.ExtensionContext): void {
         trackingService.setScrapeInterval(getHistoryScrapeInterval());
         trackingService.onConfigurationChanged();
       }
-      if (e.affectsConfiguration('copilotLiveCostTracker.agentHost.enabled')) {
+      if (e.affectsConfiguration('copilotLiveCostTracker.agentHost.enabled')
+        || e.affectsConfiguration('copilotLiveCostTracker.agentHost.showHelperSessions')) {
         void trackingService.refresh();
       }
       // Re-arm the alert debounce when notifications are toggled, so enabling
