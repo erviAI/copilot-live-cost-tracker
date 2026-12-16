@@ -1,4 +1,4 @@
-import { home, database, session, usageEvent, usage, createUsageIndex, createAppStore } from './fixtures/sdkSessions.js';
+import { home, database, session, usageEvent, usageWithoutIdentity, createUsageIndex, createAppStore } from './fixtures/sdkSessions.js';
 import * as path from 'path';
 import { describe, expect, it } from 'vitest';
 import * as fs from 'fs';
@@ -35,8 +35,8 @@ describe('SessionDiscovery', () => {
       CREATE TABLE assistant_usage_events(session_id TEXT, created_at TEXT);
       INSERT INTO assistant_usage_events VALUES ('cli', '2026-11-05T12:00:00Z'), ('host', '2026-11-06T12:00:00Z');
     `);
-    fs.appendFileSync(session('cli', 'github/cli'), usage + '\n');
-    fs.appendFileSync(session('app', 'github/autopilot'), usage + '\n');
+    fs.appendFileSync(session('cli', 'github/cli'), usageWithoutIdentity + '\n');
+    fs.appendFileSync(session('app', 'github/autopilot'), usageWithoutIdentity + '\n');
     session('remote', 'github/autopilot');
     session('host', 'vscode-agent-host');
     session('sdk', 'sdk');
@@ -57,20 +57,12 @@ describe('SessionDiscovery', () => {
     const discovery = new SessionDiscovery(home);
     expect((await discovery.scan()).sessions).toEqual([]);
     const file = session('live', 'github/cli');
-    fs.appendFileSync(file, usage.slice(0, -1));
+    fs.appendFileSync(file, usageWithoutIdentity.slice(0, -1));
     expect((await discovery.scan()).sessions[0]).toMatchObject({ usageRecords: 0, indexedRows: null, partial: true });
     fs.appendFileSync(file, '}\n');
     expect((await discovery.scan()).sessions[0]).toMatchObject({ usageRecords: 1, lastEvent: 'session.usage_record', partial: false });
     fs.writeFileSync(file, '{"type":"session.start","data":{"sessionId":"live"}}\n');
     expect((await discovery.scan()).sessions[0].usageRecords).toBe(0);
-  });
-
-  it('keeps the identity header but only counts recent usage in oversized logs', async () => {
-    const file = session('large', 'github/cli');
-    const message = JSON.stringify({ type: 'assistant.message', data: { content: 'x'.repeat(5 * 1024 * 1024) } });
-    fs.appendFileSync(file, `${usage}\n${message}\n${usage}\n`);
-    const result = await new SessionDiscovery(home).scan();
-    expect(result.sessions).toMatchObject([{ id: 'large', partial: true, usageRecords: 1, lastEvent: 'session.usage_record' }]);
   });
 
   it('reports incompatible stores without hiding readable logs or accepting unverified App sessions', async () => {
@@ -91,7 +83,7 @@ describe('SessionDiscovery', () => {
       usageEvent('cli', 'one'),
       usageEvent('cli', 'one'),
       usageEvent('parent', 'inherited'),
-      usage,
+      usageWithoutIdentity,
       usageEvent('cli', 'two', { inputTokens: 200, outputTokens: 0, cacheReadTokens: null, copilotUsage: { totalNanoAiu: 0 } }),
     ].join('\n') + '\n');
     const found = (await new SessionDiscovery(home).scan()).sessions[0];

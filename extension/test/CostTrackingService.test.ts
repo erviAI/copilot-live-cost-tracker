@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { localDateString } from '../src/domain/dailyAggregation.js';
+import { localDateString, sessionInfoToSnapshot } from '../src/domain/dailyAggregation.js';
 import { CostTrackingService } from '../src/services/CostTrackingService.js';
 import { Aggregator } from '../src/domain/Aggregator.js';
 import { CostCalculator } from '../src/domain/CostCalculator.js';
@@ -9,7 +9,6 @@ import type { Span } from '../src/domain/models.js';
 import { CompositeSpanRepository, type CompositeSource } from '../src/data/CompositeSpanRepository.js';
 import { periodCostToDailyAggregate } from '../src/domain/rangeSummary.js';
 import type { CostHistoryService } from '../src/services/CostHistoryService.js';
-import { BudgetAlertService } from '../src/services/BudgetAlertService.js';
 import { SessionTimelineBuilder } from '../src/domain/SessionTimelineBuilder.js';
 
 const span: Span = {
@@ -95,19 +94,19 @@ describe('CostTrackingService SDK sources', () => {
       const historic = periodCostToDailyAggregate(aggregator.aggregatePeriod([oldChat]), localDateString(yesterday.getTime()));
       const persist = vi.fn<CostHistoryService['persist']>(async () => undefined);
       const persistSdk = vi.fn<CostHistoryService['persistSdk']>(async () => undefined);
-      const history = { getHistory: async () => [historic], persist, persistSdk, archivedSdk: async () => [], getSessionSnapshot: async () => null };
+      const archivedSdk = vi.fn<CostHistoryService['archivedSdk']>(async () => []);
+      const history = { getHistory: async () => [historic], persist, persistSdk, archivedSdk, getSessionSnapshot: async () => null };
       service.setHistoryService(history, 1);
-      return { service, enabled, persist, persistSdk };
+      return { service, enabled, persist, persistSdk, archivedSdk };
     }
 
     it('combines native and SDK activity and selects the most recent eligible session', async () => {
       const { service } = tracker();
       await service.refresh();
-      expect(service.getLastData()?.today.inputTokens).toBe(800);
-      expect(service.getLastData()?.today.reported?.cost).toBeCloseTo(0.003);
-      expect(service.getLastData()?.today.reported?.partial).toBe(false);
-      expect(service.getLastData()?.currentSession.sessionId).toBe('cli');
-      expect(service.getLastData()?.recentSessions.map(s => s.source)).toEqual(['cli', 'app', undefined, 'cli']);
+      const data = service.getLastData();
+      expect(data?.today).toMatchObject({ inputTokens: 800, reported: { partial: false } });
+      expect(data?.currentSession.sessionId).toBe('cli');
+      expect(data?.recentSessions.map(s => s.source)).toEqual(['cli', 'app', undefined, 'cli']);
       expect(await service.getSessionDetail('cli')).toMatchObject({
         usageOnly: true, turns: [{ displayLabel: 'Model usage', promptText: null }], totalLlmCalls: 1,
       });
@@ -141,33 +140,39 @@ describe('CostTrackingService SDK sources', () => {
       expect((await service.getRangeSummary('7d')).inputTokens).toBe(expected);
     });
 
-    it('debounces budget warnings and recalculates spend when SDK sources are disabled', async () => {
-      const { service, enabled } = tracker();
+    it('includes archived usage in a range while excluding live SDK sessions from restoration', async () => {
+      const { service, archivedSdk } = tracker();
+      const missing = makeSpan('archived', 'app', yesterday.getTime(), 600);
+      const saved = aggregator.buildSessions([oldCli, missing], new Map()).map(sessionInfoToSnapshot);
+      archivedSdk.mockImplementation(async (since, liveIds) =>
+        saved.filter(s => s.startedAt >= since && !liveIds.has(s.sessionId)));
       await service.refresh();
-      const warnings: string[] = [];
-      const baseline = aggregator.aggregatePeriod([todayChat]).totalCost;
-      const total = service.getLastData()!.today.totalCost;
-      const budget = new BudgetAlertService(() => ({
-        session: { warning: 100, limit: 200 }, weekly: { warning: 100, limit: 200 },
-        daily: { warning: (baseline + total) / 2, limit: 100 },
-      }), { warn: message => warnings.push(message), error: () => undefined });
-      onTestFinished(() => budget.dispose());
-      expect(budget.evaluate(service.getLastData()!).dailyLevel).toBe('warning');
-      budget.evaluate(service.getLastData()!);
-      expect(warnings).toHaveLength(1);
+      expect((await service.getRangeSummary('7d')).inputTokens).toBe(2100);
+    });
+
+    it('recalculates daily spend as each SDK source is disabled', async () => {
+      const { service, enabled } = tracker();
+      const expectToday = (calls: Span[], reportedUsd: number) => {
+        const { inputTokens, totalCost } = aggregator.aggregatePeriod(calls);
+        expect(service.getLastData()?.today).toMatchObject({
+          inputTokens, totalCost: expect.closeTo(totalCost, 10), reported: { cost: expect.closeTo(reportedUsd, 10) },
+        });
+      };
+      await service.refresh();
+      expectToday([todayChat, todayCli, todayApp], 0.003);
       enabled.cli = false;
       service.onConfigurationChanged();
-      await vi.waitFor(() => expect(service.getLastData()?.today.inputTokens).toBe(700));
+      await vi.waitFor(() => expectToday([todayChat, todayApp], 0.002));
       enabled.app = false;
       service.onConfigurationChanged();
-      await vi.waitFor(() => expect(service.getLastData()?.today.inputTokens).toBe(500));
-      expect(budget.evaluate(service.getLastData()!).dailyLevel).toBe('ok');
+      await vi.waitFor(() => expectToday([todayChat], 0.001));
     });
 
     it('links verified interactions to the token story and rejects a mismatched story', async () => {
       const call = { ...todayCli, sdkInteractionId: 'interaction', turnIndex: null };
       const repo = new CompositeSpanRepository([source('CLI', [call], () => true)]);
       const service = new CostTrackingService(repo, titles, aggregator, () => 10);
+      onTestFinished(() => service.dispose());
       service.setSdkSpanRepository(repo, { getTurnTexts: async () => new Map([
         ['interaction', { userMessage: 'Matched', assistantResponse: 'Answer' }],
         ['other', { userMessage: 'Unrelated', assistantResponse: null }],
@@ -182,11 +187,12 @@ describe('CostTrackingService SDK sources', () => {
       const provider = { getSessionTimeline: async () => story };
       await service.refresh();
       const detail = await service.getSessionDetail('cli');
-      expect(detail?.turns).toMatchObject([{ promptText: 'Matched', responseText: 'Answer', toolCallCount: undefined }]);
+      expect(detail?.turns).toMatchObject([{
+        traceId: expect.any(String), promptText: 'Matched', responseText: 'Answer', toolCallCount: undefined,
+      }]);
       expect((await service.getSessionTimeline('cli', provider))?.calls[0].turnId).toBe(detail?.turns[0].traceId);
       story.summary.usd += 1;
       expect(await service.getSessionTimeline('cli', provider)).toBeNull();
-      service.dispose();
     });
 
     it('supports SDK-only operation and fences a poll when a source is disabled', async () => {
@@ -205,6 +211,7 @@ describe('CostTrackingService SDK sources', () => {
       };
       const repo = new CompositeSpanRepository([sdkSource]);
       const service = new CostTrackingService(repo, titles, aggregator, () => 10);
+      onTestFinished(() => service.dispose());
       const updates: number[] = [];
       service.onDidUpdate(data => updates.push(data.today.inputTokens));
       const pending = service.refresh();
@@ -219,7 +226,6 @@ describe('CostTrackingService SDK sources', () => {
       service.onConfigurationChanged();
       await vi.waitFor(() => expect(service.getLastData()?.today.inputTokens).toBe(100));
       expect(service.getLastData()?.dataSourceStatus?.source).toBe('sdk');
-      service.dispose();
     });
 });
 

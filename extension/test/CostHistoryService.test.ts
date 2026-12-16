@@ -70,9 +70,12 @@ describe('CostHistoryService', () => {
     it('replaces all prior days of a corrected SDK session and strips private labels after restart', async () => {
       const open = () => new CostHistoryService(tmpDir, () => 90, () => true, async () => true);
       const store = open();
-      const yesterday = Date.now() - 86400000;
+      const yesterday = new Date().setHours(12, 0, 0, 0) - 86400000;
       const row = sessionInfoToSnapshot(makeSessionInfo({ source: 'cli', startedAt: yesterday }));
-      await store.persistSdk([row, { ...row, startedAt: yesterday - 86400000 }]);
+      const earlier = { ...row, startedAt: yesterday - 86400000 };
+      await store.persistSdk([earlier, row]);
+      const original = await store.archivedSdk(0, new Set());
+      expect(original.map(s => s.startedAt).sort((a, b) => a - b)).toEqual([earlier.startedAt, yesterday]);
       const corrected = { ...row, totalCost: 0.1, byModel: [{ ...row.byModel[0], totalCost: 0.1 }] };
       await store.persistSdk([corrected]);
       const reopened = open();

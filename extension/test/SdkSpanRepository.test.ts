@@ -9,43 +9,55 @@ import { PricingEngine } from '../src/domain/PricingEngine.js';
 import { SdkUsageRepository } from '../src/data/SdkUsageRepository.js';
 import { SdkSpanRepository } from '../src/data/SdkSpanRepository.js';
 
+function repositories(discovery = new SessionDiscovery(home)) {
+  const reader = new SdkUsageRepository(discovery, home);
+  return {
+    reader,
+    cli: new SdkSpanRepository('CLI', discovery, reader, home),
+    app: new SdkSpanRepository('App', discovery, reader, home),
+  };
+}
+
+function sessionWithUsage(id: string, client: string) {
+  fs.appendFileSync(session(id, client), usageEvent(id, 'one') + '\n');
+}
+
+function event(type: string, data: object, seconds = 0) {
+  return JSON.stringify({ type, data, timestamp: `2026-11-04T12:00:${String(seconds).padStart(2, '0')}Z` });
+}
+
 describe('SdkSpanRepository', () => {
   it('rechecks corrected index credits even when the count, timestamp and log are unchanged', async () => {
     createUsageIndex({ nanoAiu: 250000001 });
-    fs.appendFileSync(session('cli', 'github/cli'), usageEvent('cli', 'one') + '\n');
-    const discovery = new SessionDiscovery(home, false);
-    const repo = new SdkSpanRepository('CLI', discovery, new SdkUsageRepository(discovery, home), home);
-    expect(await repo.getSpansSince(0)).toEqual([]);
+    sessionWithUsage('cli', 'github/cli');
+    const { cli } = repositories(new SessionDiscovery(home, false));
+    expect(await cli.getSpansSince(0)).toEqual([]);
     database('session-store.db', 'UPDATE assistant_usage_events SET total_nano_aiu = 250000000');
-    expect(await repo.getSpansForSession('cli')).toMatchObject([{ reportedNanoAiu: 250000000 }]);
+    expect(await cli.getSpansForSession('cli')).toMatchObject([{ reportedNanoAiu: 250000000 }]);
     database('session-store.db', 'UPDATE assistant_usage_events SET total_nano_aiu = 0');
-    expect(await repo.getSpansSince(0)).toEqual([]);
+    expect(await cli.getSpansSince(0)).toEqual([]);
     database('session-store.db', 'UPDATE assistant_usage_events SET total_nano_aiu = NULL');
-    expect(await repo.getSpansSince(0)).toHaveLength(1);
+    expect(await cli.getSpansSince(0)).toMatchObject([{ reportedNanoAiu: 250000000 }]);
   });
 
   it('retries a failed shared read without waiting for the session revision to change', async () => {
-    fs.appendFileSync(session('cli', 'github/cli'), usageEvent('cli', 'one') + '\n');
-    const discovery = new SessionDiscovery(home);
-    const reader = new SdkUsageRepository(discovery, home);
-    const repo = new SdkSpanRepository('CLI', discovery, reader, home);
-    const read = vi.spyOn(reader, 'getSessionUsage').mockRejectedValueOnce(new Error('busy'));
-    const failed = await Promise.allSettled([repo.getSpansForSession('cli'), repo.getSpansForSession('cli')]);
-    expect(failed.map(r => r.status)).toEqual(['rejected', 'rejected']);
+    sessionWithUsage('cli', 'github/cli');
+    const { cli, reader } = repositories();
+    const error = new Error('busy');
+    const read = vi.spyOn(reader, 'getSessionUsage').mockRejectedValueOnce(error);
+    const failed = await Promise.allSettled([cli.getSpansForSession('cli'), cli.getSpansForSession('cli')]);
+    expect(failed).toEqual([{ status: 'rejected', reason: error }, { status: 'rejected', reason: error }]);
     expect(read).toHaveBeenCalledTimes(1);
-    expect(await repo.getSpansForSession('cli')).toHaveLength(1);
+    expect(await cli.getSpansForSession('cli')).toHaveLength(1);
   });
 
   it('attributes completed tools once by request ID without collecting payloads or increasing spend', async () => {
     const file = session('cli', 'github/cli');
-    const event = (type: string, data: object, seconds: number) => JSON.stringify({
-      type, data, timestamp: `2026-11-04T12:00:0${seconds}Z`,
-    });
     const request = { toolCallId: 'tool', name: 'lookup', arguments: 'private arguments' };
     const complete = event('tool.execution_complete', { toolCallId: 'tool', success: false, result: 'private result' }, 4);
     fs.appendFileSync(file, [
-      event('assistant.turn_start', { interactionId: 'turn' }, 0),
-      event('assistant.message', { apiCallId: 'api', toolRequests: [request, { ...request, toolCallId: 'pending' }] }, 0),
+      event('assistant.turn_start', { interactionId: 'turn' }),
+      event('assistant.message', { apiCallId: 'api', toolRequests: [request, { ...request, toolCallId: 'pending' }] }),
       usageEvent('cli', 'one', { apiCallId: 'api', model: 'claude-opus-4-5' }),
       usageEvent('cli', 'two', { apiCallId: 'another', model: 'claude-opus-4-5', inputTokens: 10000 }),
       event('tool.execution_start', { toolCallId: 'tool', toolName: 'lookup' }, 1),
@@ -54,9 +66,8 @@ describe('SdkSpanRepository', () => {
       event('tool.execution_start', { toolCallId: 'orphan', toolName: 'unknown' }, 1),
       event('tool.execution_complete', { toolCallId: 'orphan', success: true }, 2),
     ].join('\n') + '\n');
-    const discovery = new SessionDiscovery(home);
-    const reader = new SdkUsageRepository(discovery, home);
-    const spans = await new SdkSpanRepository('CLI', discovery, reader, home).getSpansSince(0);
+    const spans = await repositories().cli.getSpansSince(0);
+    expect(spans).toHaveLength(2);
     expect(spans.flatMap(s => s.sdkTools ?? []).map(t => t.sdkToolId)).toEqual(['tool']);
     const aggregator = new Aggregator(new CostCalculator(new PricingEngine()));
     const detail = aggregator.aggregateSessionDetail('cli', spans);
@@ -79,14 +90,12 @@ describe('SdkSpanRepository', () => {
     const toolCallId = 'tool';
     fs.appendFileSync(file, [
       usageEvent('cli', 'one', { apiCallId: 'api' }),
-      JSON.stringify({ type: 'assistant.message', data: { apiCallId: 'api', toolRequests: [{ toolCallId, name: 'lookup' }] } }),
-      JSON.stringify({ type: 'tool.execution_start', timestamp: '2026-11-04T12:00:01Z', data: { toolCallId, toolName } }),
-      JSON.stringify({ type: 'tool.execution_complete', timestamp: `2026-11-04T12:00:0${end}Z`, data: { toolCallId, success: true } }),
+      event('assistant.message', { apiCallId: 'api', toolRequests: [{ toolCallId, name: 'lookup' }] }),
+      event('tool.execution_start', { toolCallId, toolName }, 1),
+      event('tool.execution_complete', { toolCallId, success: true }, end),
       '',
     ].join('\n'));
-    const discovery = new SessionDiscovery(home);
-    const repo = new SdkSpanRepository('CLI', discovery, new SdkUsageRepository(discovery, home), home);
-    const spans = await repo.getSpansSince(0);
+    const spans = await repositories().cli.getSpansSince(0);
     expect(spans).toHaveLength(1);
     expect(spans.flatMap(s => s.sdkTools ?? [])).toEqual([]);
   });
@@ -97,18 +106,17 @@ describe('SdkSpanRepository', () => {
     session('other', 'github/cli');
     const discovery = new SessionDiscovery(home, false);
     await discovery.scan();
-    const reader = new SdkUsageRepository(discovery, home);
-    const repo = new SdkSpanRepository('CLI', discovery, reader, home);
+    const { cli, reader } = repositories(discovery);
     const reads = vi.spyOn(reader, 'getSessionUsage');
     const listing = vi.spyOn(fs.promises, 'readdir');
     try {
-      const results = await Promise.all([repo.getSpansForSession('cli'), repo.getSpansForSession('cli')]);
+      const results = await Promise.all([cli.getSpansForSession('cli'), cli.getSpansForSession('cli')]);
       expect(results.map(calls => calls.length)).toEqual([1, 1]);
       expect(reads).toHaveBeenCalledTimes(1);
       expect(listing).not.toHaveBeenCalled();
       expect(discovery.canRestore('other')).toBe(false);
       fs.appendFileSync(path.join(path.dirname(file), 'workspace.yaml'), 'last_client_name: vscode-agent-host\n');
-      expect(await repo.getSpansForSession('cli')).toEqual([]);
+      expect(await cli.getSpansForSession('cli')).toEqual([]);
     } finally {
       listing.mockRestore();
     }
@@ -116,39 +124,36 @@ describe('SdkSpanRepository', () => {
 
   it('adapts verified CLI calls, caches unchanged sessions, and refreshes after appends', async () => {
     const file = session('cli', 'github/cli');
-    fs.appendFileSync(file, `${JSON.stringify({ type: 'assistant.turn_start', data: { interactionId: 'turn-1' } })}\n${usageEvent('cli', 'one')}\n`);
-    const discovery = new SessionDiscovery(home);
-    const reader = new SdkUsageRepository(discovery, home);
+    fs.appendFileSync(file, `${event('assistant.turn_start', { interactionId: 'turn-1' })}\n${usageEvent('cli', 'one')}\n`);
+    const { cli, reader } = repositories();
     const read = vi.spyOn(reader, 'getSessionUsage');
-    const cli = new SdkSpanRepository('CLI', discovery, reader, home);
-    const app = new SdkSpanRepository('App', discovery, reader, home);
     const spans = await cli.getSpansSince(0);
-    expect(spans).toHaveLength(1);
-    expect(spans[0]).toMatchObject({
+    expect(spans).toMatchObject([{
       chatSessionId: 'cli', source: 'cli', requestModel: 'test-model', inputTokens: 123,
       outputTokens: 5, cachedTokens: 100, cacheWriteTokens: 20, reasoningTokens: 0,
       reportedNanoAiu: 250000000, startTimeMs: Date.parse('2026-11-04T12:00:00Z') - 1234,
-      traceId: JSON.stringify(['sdk', 'cli', 'turn-1']),
-    });
+      sdkInteractionId: 'turn-1',
+    }]);
     expect(await cli.getSpansForSession('cli')).toEqual(spans);
     expect(read).toHaveBeenCalledTimes(1);
-    expect(await app.getSpansSince(0)).toEqual([]);
     expect(await cli.getSpansSince(Date.parse('2026-11-05T00:00:00Z'))).toEqual([]);
-    fs.appendFileSync(file, `${usageEvent('cli', 'two')}\n`);
-    expect(await cli.getSpansForSession('cli')).toHaveLength(2);
+    fs.appendFileSync(file, [
+      usageEvent('cli', 'two'), event('assistant.turn_start', { interactionId: 'turn-2' }), usageEvent('cli', 'three'), '',
+    ].join('\n'));
+    const refreshed = await cli.getSpansForSession('cli');
     expect(read).toHaveBeenCalledTimes(2);
+    expect(refreshed.map(s => s.sdkInteractionId)).toEqual(['turn-1', 'turn-1', 'turn-2']);
+    expect(refreshed[0].traceId).toBe(refreshed[1].traceId);
+    expect(refreshed[0].traceId).not.toBe(refreshed[2].traceId);
   });
 
   it('keeps App usage separate from CLI and Agent Host sessions', async () => {
     createAppStore({ id: 'app' }, { id: 'remote', location: 'remote' });
-    fs.appendFileSync(session('cli', 'github/cli'), `${usageEvent('cli', 'cli-call')}\n`);
-    fs.appendFileSync(session('app', 'github/autopilot'), `${usageEvent('app', 'app-call')}\n`);
-    fs.appendFileSync(session('remote', 'github/autopilot'), `${usageEvent('remote', 'remote-call')}\n`);
-    fs.appendFileSync(session('host', 'vscode-agent-host'), `${usageEvent('host', 'host-call')}\n`);
-    const discovery = new SessionDiscovery(home);
-    const reader = new SdkUsageRepository(discovery, home);
-    const cli = new SdkSpanRepository('CLI', discovery, reader, home);
-    const app = new SdkSpanRepository('App', discovery, reader, home);
+    sessionWithUsage('cli', 'github/cli');
+    sessionWithUsage('app', 'github/autopilot');
+    sessionWithUsage('remote', 'github/autopilot');
+    sessionWithUsage('host', 'vscode-agent-host');
+    const { cli, app } = repositories();
     expect((await cli.getSpansSince(0)).map(span => [span.chatSessionId, span.source])).toEqual([['cli', 'cli']]);
     expect((await app.getSpansSince(0)).map(span => [span.chatSessionId, span.source])).toEqual([['app', 'app']]);
     expect(await app.getSpansForSession('host')).toEqual([]);
@@ -156,9 +161,8 @@ describe('SdkSpanRepository', () => {
 
   it('requires local App evidence again after a temporary metadata outage', async () => {
     createAppStore({ id: 'app' });
-    fs.appendFileSync(session('app', 'github/autopilot'), usageEvent('app', 'one') + '\n');
-    const discovery = new SessionDiscovery(home, false);
-    const app = new SdkSpanRepository('App', discovery, new SdkUsageRepository(discovery, home), home);
+    sessionWithUsage('app', 'github/autopilot');
+    const { app } = repositories(new SessionDiscovery(home, false));
     const file = path.join(home, 'data.db');
     expect(await app.getSpansForSession('app')).toHaveLength(1);
     fs.renameSync(file, file + '.offline');
@@ -168,7 +172,7 @@ describe('SdkSpanRepository', () => {
   });
 
   it('excludes sessions overlapping native traces even when cached', async () => {
-    fs.appendFileSync(session('cli', 'github/cli'), `${usageEvent('cli', 'one')}\n`);
+    sessionWithUsage('cli', 'github/cli');
     const discovery = new SessionDiscovery(home);
     const reader = new SdkUsageRepository(discovery, home);
     const read = vi.spyOn(reader, 'getSessionUsage');

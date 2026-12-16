@@ -96,7 +96,7 @@ export function session(id: string, client: string, extra = ''): string {
   return file;
 }
 
-export const usage = JSON.stringify({
+export const usageWithoutIdentity = JSON.stringify({
   type: 'session.usage_record', timestamp: '2026-11-04T12:00:00Z',
   data: { usage: { inputTokens: 123, outputTokens: 5 } },
 });

@@ -21,6 +21,7 @@ const span = {
   },
 };
 const line = JSON.stringify(span) + '\n';
+const appLine = JSON.stringify({ ...span, attributes: { ...span.attributes, 'gen_ai.conversation.id': 'app' } }) + '\n';
 
 beforeEach(() => {
   file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sdk-trace-')), 'export.jsonl');
@@ -32,7 +33,7 @@ afterEach(() => {
   fs.rmdirSync(path.dirname(file));
 });
 
-it('matches only unique SDK chat spans and never copies charges or mutates calls', async () => {
+it('ignores unrelated records and replayed spans without copying trace charges', async () => {
   const unrelated = [
     { type: 'metric' }, { resource: { attributes: { 'service.name': 'copilot-chat' } } },
     { attributes: { ...span.attributes, 'gen_ai.operation.name': 'invoke_agent' } },
@@ -46,6 +47,12 @@ it('matches only unique SDK chat spans and never copies charges or mutates calls
     traceId: span.traceId, spanId: span.spanId, parentSpanId: span.parentSpanId, durationMs: 700,
   });
   expect(calls[0].nanoAiu).toBe(123);
+});
+
+it('rejects ambiguous matches on either side of a service request', async () => {
+  fs.writeFileSync(file, line);
+  await reader.refresh();
+  expect(reader.match('cli', calls).size).toBe(1);
   expect(reader.match('cli', [...calls, { ...calls[0], id: 'second' }]).size).toBe(0);
   fs.appendFileSync(file, JSON.stringify({ ...span, spanId: 'd'.repeat(16) }) + '\n');
   await reader.refresh();
@@ -53,9 +60,8 @@ it('matches only unique SDK chat spans and never copies charges or mutates calls
 });
 
 it('reads only the last 8 MiB, including a record starting exactly at the boundary', async () => {
-  const app = line.replace('"cli"', '"app"');
-  const padding = 8 * 1024 * 1024 - Buffer.byteLength(app);
-  fs.writeFileSync(file, line + app + ' '.repeat(padding - 1) + '\n');
+  const padding = 8 * 1024 * 1024 - Buffer.byteLength(appLine);
+  fs.writeFileSync(file, line + appLine + ' '.repeat(padding - 1) + '\n');
   expect(await reader.refresh()).toContain('Partial');
   expect(reader.match('cli', calls).size).toBe(0);
   expect(reader.match('app', calls).size).toBe(1);
@@ -74,7 +80,7 @@ it('drops old matches on rewrite and removal while recovering after malformed li
   fs.writeFileSync(file, line);
   await reader.refresh();
   expect(reader.match('cli', calls).size).toBe(1);
-  fs.writeFileSync(file, 'invalid\n' + line.replace('"cli"', '"app"'));
+  fs.writeFileSync(file, 'invalid\n' + appLine);
   expect(await reader.refresh()).toContain('Partial');
   expect(reader.match('cli', calls).size).toBe(0);
   expect(reader.match('app', calls).size).toBe(1);
@@ -83,12 +89,15 @@ it('drops old matches on rewrite and removal while recovering after malformed li
   expect(reader.match('app', calls).size).toBe(0);
 });
 
-it('rejects invalid timestamps and negative durations', async () => {
-  for (const endTime of [null, [101], [101, 1e9], [99, 0]]) {
-    fs.appendFileSync(file, JSON.stringify({ ...span, endTime }) + '\n');
-    await reader.refresh();
-    expect(reader.match('cli', calls).size).toBe(0);
-  }
+it.each([
+  ['missing end time', null],
+  ['missing nanoseconds', [101]],
+  ['nanoseconds out of range', [101, 1e9]],
+  ['end before start', [99, 0]],
+] as const)('ignores a span with %s', async (_, endTime) => {
+  fs.writeFileSync(file, JSON.stringify({ ...span, endTime }) + '\n');
+  await reader.refresh();
+  expect(reader.match('cli', calls).size).toBe(0);
 });
 
 it('clears stale matches when a larger file replaces the exporter', async () => {
@@ -97,7 +106,7 @@ it('clears stale matches when a larger file replaces the exporter', async () => 
   expect(reader.match('cli', calls).size).toBe(1);
   fs.renameSync(file, file + '.old');
   try {
-    fs.writeFileSync(file, line.replace('"cli"', '"app"') + ' '.repeat(4096));
+    fs.writeFileSync(file, appLine + ' '.repeat(4096));
     await reader.refresh();
     expect(reader.match('cli', calls).size).toBe(0);
     expect(reader.match('app', calls).size).toBe(1);
@@ -136,6 +145,7 @@ it('links only verified tool and subagent spans without changing charges, groupi
   expect(after.byTool).toEqual(before.byTool);
   expect(JSON.stringify(after)).not.toContain('private');
   expect(spans[0].sdkTrace).toBeUndefined();
+  expect(spans[0].sdkTools?.[0].sdkTrace).toBeUndefined();
   const [unrelated] = reader.enrich('cli', [{ ...spans[0], sdkAgentId: 'different' }]);
   expect(unrelated.sdkTrace?.agentSpanId).toBeUndefined();
 });
