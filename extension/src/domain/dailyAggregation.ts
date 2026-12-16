@@ -20,6 +20,7 @@ export function localDateString(ms: number): string {
 export function sessionInfoToSnapshot(s: SessionInfo): SessionSnapshot {
   return {
     sessionId: s.sessionId,
+    ...(s.source === 'cli' || s.source === 'app' ? { source: s.source } : {}),
     title: s.title,
     workspace: s.workspace,
     totalCost: s.totalCost,

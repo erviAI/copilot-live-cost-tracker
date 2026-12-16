@@ -8,6 +8,11 @@ import { attributeToolCosts, bindToolsToModelCalls, groupToolSpansBySession, too
 /** GitHub bills one AI credit at one US cent; spans report credits in nano-AIU. */
 export const USD_PER_NANO_AIU = 0.01 / 1e9;
 
+function includeSdkTools(spans: Span[], native?: ToolCallSpan[]): ToolCallSpan[] | undefined {
+  const sdk = spans.flatMap(s => s.sdkTools ?? []);
+  return sdk.length ? [...native ?? [], ...sdk] : native;
+}
+
 /**
  * Duration to use for a call's output-tokens-per-second, or null when the rate
  * can't be stated exactly. Tool execution isn't nested under model calls, so a
@@ -85,6 +90,7 @@ export class Aggregator {
       }
     }
 
+    toolSpans = includeSdkTools(allSpans, toolSpans);
     const toolCosts = toolSpans ? this.attributeToolCosts(allSpans, toolSpans) : null;
     const toolSpansBySession = toolSpans
       ? groupToolSpansBySession(toolSpans, buildTraceToSessionMap(allSpans))
@@ -375,6 +381,7 @@ export class Aggregator {
     workspaces?: Map<string, string | null>,
     toolSpans?: ToolCallSpan[]
   ): SessionInfo[] {
+    toolSpans = includeSdkTools(spans, toolSpans);
     const bySession = toolSpans
       ? groupToolSpansBySession(toolSpans, buildTraceToSessionMap(spans))
       : null;
@@ -422,6 +429,7 @@ export class Aggregator {
       const startedAt = Math.min(...sessionSpans.map(s => s.startTimeMs));
       const endedAt = Math.max(...sessionSpans.map(s => s.endTimeMs));
       const primaryModel = period.byModel[0]?.model ?? null;
+      const source = sessionSpans.find(s => s.source)?.source;
 
       sessionInfos.push({
         sessionId,
@@ -438,10 +446,10 @@ export class Aggregator {
         cachedTokens: period.cachedTokens,
         cacheWriteTokens: period.byModel.reduce((sum, m) => sum + m.cacheWriteTokens, 0),
         byModel: period.byModel,
-        byTool: toolSpansBySession && toolCosts
+        byTool: toolSpansBySession && toolCosts && ((source !== 'cli' && source !== 'app') || toolSpansBySession.has(sessionId))
           ? toolUsageFromSpans(toolSpansBySession.get(sessionId) ?? [], toolCosts)
           : undefined,
-        ...(sessionSpans.some(s => s.source === 'harness') ? { source: 'harness' as const } : {}),
+        ...(source ? { source } : {}),
         ...(period.reported ? { reported: period.reported } : {}),
       });
     }
@@ -489,6 +497,20 @@ export class Aggregator {
 
     // --- Tool/function calls grouped by trace (turn) ---
     const toolCallsByTrace = new Map<string, ToolCall[]>();
+    for (const span of spans) {
+      for (const tool of span.sdkTools ?? []) {
+        const calls = toolCallsByTrace.get(tool.traceId) ?? [];
+        calls.push({
+          spanId: tool.spanId, traceId: tool.traceId, parentSpanId: tool.parentSpanId,
+          requestedBySpanId: tool.requestedBySpanId, toolName: tool.toolName,
+          sdkTrace: tool.sdkTrace,
+          operationName: 'execute_tool', agentName: span.agentName,
+          startTimeMs: tool.startTimeMs, durationMs: tool.endTimeMs - tool.startTimeMs,
+          status: tool.statusCode === 2 ? 'error' : 'ok',
+        });
+        toolCallsByTrace.set(tool.traceId, calls);
+      }
+    }
     for (const s of toolSpans ?? []) {
       if (!s.toolName) continue;
       const arr = toolCallsByTrace.get(s.traceId) ?? [];
@@ -603,7 +625,7 @@ export class Aggregator {
         const cacheWriteTokens = this.cacheWriteOf(s, model);
         const cost = this.calculator.calculate(model, s.inputTokens, s.outputTokens, s.cachedTokens, cacheWriteTokens, s.maxPromptTokens);
         return {
-          spanId: s.spanId, traceId: s.traceId, agentName: s.agentName, model,
+          spanId: s.spanId, traceId: s.traceId, agentName: s.agentName, model, sdkTrace: s.sdkTrace,
           inputTokens: s.inputTokens, outputTokens: s.outputTokens,
           cachedTokens: s.cachedTokens, cacheWriteTokens,
           reasoningTokens: s.reasoningTokens,
@@ -619,7 +641,8 @@ export class Aggregator {
       // Resolve full prompt/response text, keyed by turnIndex or, for sources
       // whose turns are traces (Copilot harness interactions), by traceId.
       const text = turnTexts?.get(turnIndex) ?? turnTexts?.get(traceId);
-      const origin = classifyTurnOrigin({ label, promptText: text?.userMessage });
+      const sdk = turnSpans[0].source === 'cli' || turnSpans[0].source === 'app';
+      const origin = classifyTurnOrigin({ label, promptText: text?.userMessage, isSubagent: !!turnSpans[0].sdkAgentId });
 
       // Bind each tool/function call to the model call that requested it.
       // Scope by parentSpanId (the owning agent) so parallel subagents never
@@ -636,7 +659,10 @@ export class Aggregator {
         traceId,
         label,
         origin,
-        displayLabel: autoTurnLabel(origin, label ?? text?.userMessage),
+        displayLabel: autoTurnLabel(origin, label ?? text?.userMessage) ?? (sdk
+          ? text?.userMessage?.slice(0, 60) || (isCompactionAgent(turnSpans[0]) ? 'Compaction'
+            : origin === 'subagent' ? 'Subagent usage' : 'Model usage')
+          : null),
         agentName: parentSpans[0]?.agentName ?? turnSpans[0]?.agentName ?? null,
         model: parentSpans[0]?.responseModel ?? parentSpans[0]?.requestModel ?? turnSpans[0]?.responseModel ?? turnSpans[0]?.requestModel ?? null,
         startTimeMs: Math.min(...turnSpans.map(s => s.startTimeMs)),
@@ -650,7 +676,7 @@ export class Aggregator {
         spans: spanDetails,
         children: children.length > 0 ? children : undefined,
         toolCalls: unboundTools.length > 0 ? unboundTools : undefined,
-        toolCallCount: turnToolCalls.length,
+        toolCallCount: sdk && !turnToolCalls.length ? undefined : turnToolCalls.length,
         byTool: turnToolCalls.length > 0 ? toolUsageFromCalls([turnToolCalls]) : undefined,
         promptText: text?.userMessage ?? null,
         responseText: text?.assistantResponse ?? null,

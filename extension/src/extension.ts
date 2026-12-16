@@ -4,6 +4,10 @@ import * as path from 'path';
 
 import { AgentTracesRepository } from './data/AgentTracesRepository.js';
 import { CompositeSpanRepository } from './data/CompositeSpanRepository.js';
+import { SessionDiscovery } from './data/SessionDiscovery.js';
+import { SdkUsageRepository } from './data/SdkUsageRepository.js';
+import { SdkTraceReader } from './data/SdkTraceReader.js';
+import { SdkSpanRepository } from './data/SdkSpanRepository.js';
 import { CompositeTitleResolver, CompositeTurnTextProvider } from './data/CompositeTitleResolver.js';
 import { HarnessSessionRepository } from './data/HarnessSessionRepository.js';
 import { HarnessTimelineRepository } from './data/HarnessTimelineRepository.js';
@@ -18,9 +22,10 @@ import { CostHistoryService } from './services/CostHistoryService.js';
 import { BudgetAlertService } from './services/BudgetAlertService.js';
 import { StatusBarController } from './presentation/StatusBarController.js';
 import { SidebarWebviewProvider } from './presentation/SidebarWebviewProvider.js';
+import { registerSessionDiagnostics } from './presentation/SessionDiagnosticsView.js';
 import { DashboardPanel } from './presentation/DashboardPanel.js';
 import { VsCodeNotifier } from './presentation/VsCodeNotifier.js';
-import { getPollingInterval, getBudgetThresholds, getPricingOverrides, getCostDataSource, getHistoryEnabled, getHistoryRetentionDays, getHistoryScrapeInterval, isAgentHostEnabled, areHelperSessionsShown, getMissingOtelSettings, AGENT_HOST_OTEL_DB_SPAN_EXPORTER_SETTING } from './config.js';
+import { getPollingInterval, getBudgetThresholds, getPricingOverrides, getCostDataSource, getHistoryEnabled, getHistoryRetentionDays, getHistoryScrapeInterval, isAgentHostEnabled, isCliEnabled, isAppEnabled, areHelperSessionsShown, getMissingOtelSettings, AGENT_HOST_OTEL_DB_SPAN_EXPORTER_SETTING, getSdkOtelFile, isSdkDiagnosticsEnabled } from './config.js';
 import { createLogger } from './logger.js';
 
 let _trackingService: CostTrackingService | null = null;
@@ -41,9 +46,21 @@ export function activate(context: vscode.ExtensionContext): void {
   const harnessSessions = new HarnessSessionRepository();
   // Per-call token story of harness sessions, read from the same events.jsonl logs.
   const harnessTimelines = new HarnessTimelineRepository();
+  const sdkDiscovery = new SessionDiscovery(undefined, false);
+  const sdkUsage = new SdkUsageRepository(sdkDiscovery);
+  const hasNativeTrace = async (id: string): Promise<boolean> =>
+    await chatSpanRepo.hasChatSession(id) || await harnessSpanRepo.hasChatSession(id);
+  const cliSpanRepo = new SdkSpanRepository('CLI', sdkDiscovery, sdkUsage, undefined, hasNativeTrace);
+  const appSpanRepo = new SdkSpanRepository('App', sdkDiscovery, sdkUsage, undefined, hasNativeTrace);
+  const sdkSources = [
+    { name: 'Copilot CLI', repo: cliSpanRepo, enabled: isCliEnabled },
+    { name: 'Copilot App', repo: appSpanRepo, enabled: isAppEnabled },
+  ];
+  const sdkSpanRepo = new CompositeSpanRepository(sdkSources);
   const spanRepo = new CompositeSpanRepository([
     { name: 'Copilot Chat', repo: chatSpanRepo, enabled: () => true },
     { name: 'Copilot harness', repo: harnessSpanRepo, enabled: isAgentHostEnabled, labels: harnessSessions },
+    ...sdkSources,
   ]);
   const debugLogsRepo = new DebugLogsRepository(userDir);
   // Resolve title sources from the same User directory as the other Copilot DBs.
@@ -51,7 +68,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const stateRepo = new StateRepository(workspaceStorageRoot, userDir);
   const titleResolver = new CompositeTitleResolver([
     { resolver: stateRepo, enabled: () => true },
-    { resolver: harnessSessions, enabled: isAgentHostEnabled },
+    { resolver: harnessSessions, enabled: () => isAgentHostEnabled() || isCliEnabled() || isAppEnabled() },
   ]);
   const turnTexts = new CompositeTurnTextProvider([
     { provider: stateRepo, enabled: () => true },
@@ -80,6 +97,8 @@ export function activate(context: vscode.ExtensionContext): void {
     spanRepo // ...and compaction summaries, which only trace DBs record
   );
   _trackingService = trackingService;
+  let traces = new SdkTraceReader(getSdkOtelFile());
+  trackingService.setSdkSpanRepository(sdkSpanRepo, harnessSessions, () => traces);
   trackingService.setHelperSessionFilter(harnessSessions, areHelperSessionsShown);
 
   const budgetService = new BudgetAlertService(getBudgetThresholds, new VsCodeNotifier());
@@ -88,7 +107,9 @@ export function activate(context: vscode.ExtensionContext): void {
   if (getHistoryEnabled()) {
     const historyService = new CostHistoryService(
       context.globalStorageUri.fsPath,
-      getHistoryRetentionDays
+      getHistoryRetentionDays,
+      source => source === 'cli' ? isCliEnabled() : isAppEnabled(),
+      async id => sdkDiscovery.canRestore(id) && !await hasNativeTrace(id)
     );
     trackingService.setHistoryService(historyService, getHistoryScrapeInterval(), getHistoryRetentionDays);
     // Check if a day rollover happened while extension was inactive
@@ -101,6 +122,13 @@ export function activate(context: vscode.ExtensionContext): void {
 
   // --- Presentation ---
   const statusBar = new StatusBarController();
+  let diagnostics: vscode.Disposable | undefined;
+  function updateDiagnostics(): void {
+    diagnostics?.dispose();
+    diagnostics = isSdkDiagnosticsEnabled() ? registerSessionDiagnostics(hasNativeTrace, traces) : undefined;
+  }
+  updateDiagnostics();
+  context.subscriptions.push({ dispose: () => diagnostics?.dispose() });
   const sidebarProvider = new SidebarWebviewProvider(context.extensionUri);
   sidebarProvider.setSessionDetailHandler((sessionId) => trackingService.getSessionDetail(sessionId));
   sidebarProvider.setRangeSummaryHandler((preset) => trackingService.getRangeSummary(preset));
@@ -136,7 +164,7 @@ export function activate(context: vscode.ExtensionContext): void {
       panel.setRangeSummaryHandler((preset) => trackingService.getRangeSummary(preset));
       panel.setSessionTurnsHandler((sessionId, withResponses) => trackingService.getSessionTurns(sessionId, withResponses));
       panel.setCompactionSummaryHandler((spanId) => trackingService.getCompactionSummary(spanId));
-      panel.setSessionTimelineHandler(async (sessionId) => isAgentHostEnabled() ? harnessTimelines.getSessionTimeline(sessionId) : null);
+      panel.setSessionTimelineHandler(sessionId => trackingService.getSessionTimeline(sessionId, harnessTimelines));
       const data = trackingService.getLastData();
       if (data) {
         panel.update(data, budgetService.evaluate(data));
@@ -166,14 +194,14 @@ export function activate(context: vscode.ExtensionContext): void {
   // --- Configuration change listener ---
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('copilotLiveCostTracker.sdk')) {
+        traces = new SdkTraceReader(getSdkOtelFile());
+        updateDiagnostics();
+      }
       if (e.affectsConfiguration('copilotLiveCostTracker')) {
         pricingEngine.setOverrides(getPricingOverrides());
         trackingService.setScrapeInterval(getHistoryScrapeInterval());
         trackingService.onConfigurationChanged();
-      }
-      if (e.affectsConfiguration('copilotLiveCostTracker.agentHost.enabled')
-        || e.affectsConfiguration('copilotLiveCostTracker.agentHost.showHelperSessions')) {
-        void trackingService.refresh();
       }
       // Re-arm the alert debounce when notifications are toggled, so enabling
       // them mid-session still surfaces an already-breached threshold instead of
@@ -213,7 +241,7 @@ async function ensureOtelDbSpanExporterEnabled(userDir: string): Promise<void> {
   const openSetting = 'Open Setting';
   const settings = missing.map(s => `"${s}"`).join(' and ');
   const choice = await vscode.window.showWarningMessage(
-    'Copilot Live Cost & Token Tracker needs OpenTelemetry tracing to read token usage. ' +
+    'Tracking VS Code Chat and Agents requires OpenTelemetry tracing. CLI and App tracking does not. ' +
       `Enable ${settings} so Copilot writes its trace database${missing.length > 1 ? 's' : ''}.`,
     enable,
     openSetting

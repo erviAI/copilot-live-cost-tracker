@@ -17,6 +17,23 @@ export function isAgentHostEnabled(): boolean {
   return vscode.workspace.getConfiguration(SECTION).get<boolean>('agentHost.enabled', true);
 }
 
+export function isCliEnabled(): boolean {
+  return vscode.workspace.getConfiguration(SECTION).get<boolean>('cli.enabled', true);
+}
+
+export function isAppEnabled(): boolean {
+  return vscode.workspace.getConfiguration(SECTION).get<boolean>('app.enabled', true);
+}
+
+export function getSdkOtelFile(): string {
+  return vscode.workspace.getConfiguration(SECTION).get<string>('sdk.otelFile', '').trim()
+    || process.env.COPILOT_OTEL_FILE_EXPORTER_PATH || '';
+}
+
+export function isSdkDiagnosticsEnabled(): boolean {
+  return vscode.workspace.getConfiguration(SECTION).get<boolean>('sdk.diagnostics.enabled', false);
+}
+
 /** Whether the Agent Host's background helper conversations appear in session lists. */
 export function areHelperSessionsShown(): boolean {
   return vscode.workspace.getConfiguration(SECTION).get<boolean>('agentHost.showHelperSessions', false);

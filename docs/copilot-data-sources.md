@@ -16,7 +16,7 @@ This repo studies how GitHub Copilot persists per-session telemetry and conversa
 | Session titles (VS Code-generated names) | **`state.vscdb`** → `chat.ChatSessionStore.index` |
 | Token counts for a debug-enabled VS Code Chat session (no cache write) | **`main.jsonl`** (matches `agent-traces.db` except cache_creation) |
 | Session name fallback (first user message) | **`main.jsonl`** → `user_message` events |
-| Copilot CLI (`copilot-agent`) — turns, tools, modes (no tokens) | **`events.jsonl`** |
+| Copilot CLI and desktop App discovery, activity and usage availability | **`workspace.yaml`**, **`events.jsonl`**, SDK **`session-store.db`** and App **`data.db`** |
 
 ---
 
@@ -217,7 +217,7 @@ Used by the existing `summarize-session` skill in this repo. Useful when you wan
 %USERPROFILE%\.copilot\session-state\<sessionId>\events.jsonl
 ```
 
-**Producer:** `copilot-agent`: the standalone CLI and the Copilot harness (Agent Host).
+**Producer:** `copilot-agent`: the standalone CLI, desktop App and Copilot harness (Agent Host).
 
 Records structural events:
 
@@ -255,7 +255,58 @@ flowchart LR
 ```
 
 - Every VS Code Chat turn produces spans in `agent-traces.db` and a turn row in `session-store.db`; if debug logging is on, the same data also lands in `main.jsonl`.
-- CLI sessions are **isolated**: only `events.jsonl`, no SQLite. Newer logs carry per-call usage (`session.usage_record`).
+- The CLI, App and Agent Host share an SDK home (`COPILOT_HOME`, default `~/.copilot`).
+  Its `session-store.db` is **not** the VS Code Chat database above. Compare
+  `assistant_usage_events.session_id` with `session-state/<id>/events.jsonl`;
+  either can contain usage without the other. Never add the two counts.
+- The read-only diagnostics view checks `workspace.yaml` for `client_name`
+  (`github/cli` or `github/autopilot`), matching session IDs and conflicting
+  `last_client_name` values. App sessions require local project or general chat
+  metadata in `data.db` (`sessions.id`); `cli_session` imports remain CLI.
+  App lifetime usage is separate from per-call evidence. The preview shows
+  tokens and reported credits separately for validated event records and raw
+  indexed rows; those views can overlap and should never be summed together.
+  Optional OTel dashboard details and opt-in diagnostics match `github-copilot` chat spans by both
+  `gen_ai.conversation.id` and `github.copilot.service_request_id`. Ambiguous
+  matches are omitted. The reader retains up to 5,000 span identities, skips
+  incomplete lines until terminated, and reads at most 8 MiB of records per refresh.
+  A native tool must also match the session, trace, tool call ID and name.
+  An `invoke_agent` parent is identified by trace and parent span ID; a subagent
+  must also match the usage agent ID. No exporter charge is used.
+  Missing values and partial logs are explicitly marked. The per-call preview
+  also reports accounting readiness: only complete, consistent event calls are
+  eligible, and sessions with unreconciled compaction or a checkpoint exceeding captured usage
+  are excluded, as are sessions overlapping native Chat or Agent Host traces.
+  Eligible CLI and App event calls enter live totals and range summaries only
+  when their respective settings are enabled (both default on). The tracker checks native
+  session IDs even when harness tracking is disabled. The Agent Host database
+  is relative to the **parent** of the VS Code `User` folder.
+  A positive trailing index count is tolerated only for non-forked, non-inherited
+  usage with a matching positive checkpoint total. A leading count remains
+  partial. An index-only match never establishes per-call ownership.
+  When counts agree and both sides report valid credits for every call, the
+  totals must agree in integer nano-AIU. A corrected index total invalidates
+  cached eligibility even if no calls were added. Identical owned usage IDs
+  count once; contradictory reported model, token or credit values for the
+  same ID exclude the session. Inherited records are filtered before comparison.
+- Live SDK calls are grouped by `assistant.turn_start.data.interactionId` when
+  available, otherwise by usage ID. These grouping keys are not OTel trace IDs.
+  Prompt/response text is resolved on demand using exact interaction matches.
+  The token story is display-only and must agree with verified reported credits.
+- `assistant.message.apiCallId` links tool requests to owned usage. `toolCallId`
+  joins the request to execution start and completion events. Ambiguous or
+  incomplete matches are omitted. Tool costs split an existing model call, never
+  increase totals, and require no argument or result capture. A compaction marker
+  labels an existing owned call on a unique `serviceRequestId` and matching
+  nano-AIU. A separate `compactionTokensUsed` request in a non-forked session
+  requires a unique indexed match by completion time, model, duration, tokens,
+  cache and credits, plus agreement on total call count and nano-AIU. Only the
+  event contributes spend. Missing summary reasoning tokens remain unknown.
+- With history enabled, `cost-history/sdk.json` stores source-tagged per-session
+  summaries by local call start day, without titles, workspaces or message text.
+  A new verified session replaces its previous days rather than max-merging.
+  Saved summaries are only a fallback for past days when the log has disappeared,
+  not an extra ledger to add to live calls or a fallback for rejected live logs.
 
 ## Operational notes
 
