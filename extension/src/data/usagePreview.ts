@@ -110,7 +110,8 @@ export function usageMetrics(usage: Record<string, unknown> | null) {
 export class EventUsageAccumulator {
   readonly preview: EventUsagePreview = { ...emptyUsagePreview(), skipped: 0, duplicates: 0, inherited: 0 };
   readonly recentCalls: UsageCall[] = [];
-  private readonly seen = new Set<string>();
+  private readonly seen = new Map<string, ReturnType<typeof usageMetrics>>();
+  conflicting = false;
 
   constructor(private readonly sessionId: string) {}
 
@@ -125,11 +126,16 @@ export class EventUsageAccumulator {
       this.preview.skipped++;
       return null;
     }
-    if (this.seen.has(accounting.usageId)) {
+    const metrics = usageMetrics(usage);
+    const prior = this.seen.get(accounting.usageId);
+    if (prior) {
       this.preview.duplicates++;
+      for (const key of ['model', 'input', 'output', 'cacheRead', 'cacheWrite', 'reasoning', 'nanoAiu'] as const) {
+        if (prior[key] !== null && metrics[key] !== null && prior[key] !== metrics[key]) this.conflicting = true;
+      }
       return null;
     }
-    this.seen.add(accounting.usageId);
+    this.seen.set(accounting.usageId, metrics);
     this.preview.calls++;
     add(this.preview.input, usage?.inputTokens);
     add(this.preview.output, usage?.outputTokens);
@@ -140,7 +146,7 @@ export class EventUsageAccumulator {
       apiCallId: typeof usage?.apiCallId === 'string' ? usage.apiCallId : undefined,
       serviceRequestId: typeof usage?.serviceRequestId === 'string' ? usage.serviceRequestId : undefined,
       id: accounting.usageId,
-      ...usageMetrics(usage),
+      ...metrics,
       completedAt: usageTimestamp(timestamp),
       agentId: typeof agentId === 'string' && agentId ? agentId : null,
       turnId: typeof turnId === 'string' && turnId ? turnId : null,

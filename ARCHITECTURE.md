@@ -140,3 +140,7 @@ Unit tests use [Vitest](https://vitest.dev). `vitest.config.ts` aliases the
 `vscode` import to `test/mocks/vscode.ts`, so domain and service code can be
 tested without the extension host. Run `npm test` (or `npm run test:coverage`)
 from `extension/`.
+
+SDK tests share synthetic session logs and temporary SQLite databases via
+`test/fixtures/sdkSessions.ts`. Discovery tests cover client ownership, usage
+tests cover reconciliation, and span tests cover eligibility and the adapter.

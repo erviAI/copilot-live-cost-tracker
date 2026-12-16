@@ -284,6 +284,11 @@ flowchart LR
   A positive trailing index count is tolerated only for non-forked, non-inherited
   usage with a matching positive checkpoint total. A leading count remains
   partial. An index-only match never establishes per-call ownership.
+  When counts agree and both sides report valid credits for every call, the
+  totals must agree in integer nano-AIU. A corrected index total invalidates
+  cached eligibility even if no calls were added. Identical owned usage IDs
+  count once; contradictory reported model, token or credit values for the
+  same ID exclude the session. Inherited records are filtered before comparison.
 - Live SDK calls are grouped by `assistant.turn_start.data.interactionId` when
   available, otherwise by usage ID. These grouping keys are not OTel trace IDs.
   Prompt/response text is resolved on demand using exact interaction matches.

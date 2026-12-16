@@ -67,25 +67,50 @@ describe('CostHistoryService', () => {
   });
 
   describe('persist', () => {
-    it('keeps corrected SDK days separate, strips titles, and restores only missing enabled sessions after restart', async () => {
-      let cli = true;
-      const open = () => new CostHistoryService(tmpDir, () => 90, source => source === 'app' || cli,
-        async id => id !== 'blocked');
+    it('replaces all prior days of a corrected SDK session and strips private labels after restart', async () => {
+      const open = () => new CostHistoryService(tmpDir, () => 90, () => true, async () => true);
       const store = open();
       const yesterday = Date.now() - 86400000;
       const row = sessionInfoToSnapshot(makeSessionInfo({ source: 'cli', startedAt: yesterday }));
-      const app = { ...row, source: 'app' as const, sessionId: 'app' };
-      await store.persistSdk([row, { ...row, startedAt: yesterday - 86400000 }, app, { ...app, sessionId: 'blocked' }]);
+      await store.persistSdk([row, { ...row, startedAt: yesterday - 86400000 }]);
       const corrected = { ...row, totalCost: 0.1, byModel: [{ ...row.byModel[0], totalCost: 0.1 }] };
       await store.persistSdk([corrected]);
       const reopened = open();
-      expect(await reopened.archivedSdk(0, new Set(['app']))).toEqual([{ ...corrected, title: null, workspace: null }]);
-      cli = false;
-      expect((await reopened.archivedSdk(0, new Set())).map(s => s.sessionId)).toEqual(['app']);
-      cli = true;
-      expect(await reopened.archivedSdk(0, new Set())).toHaveLength(2);
+      expect(await reopened.archivedSdk(0, new Set())).toEqual([{ ...corrected, title: null, workspace: null }]);
+      const saved = await fs.readFile(path.join(tmpDir, 'cost-history', 'sdk.json'), 'utf8');
+      expect(saved).not.toContain('Test session');
+      expect(saved).not.toContain('my-project');
       expect(await reopened.getHistory()).toEqual([]);
       expect(await reopened.getCurrentDay()).toBeNull();
+    });
+
+    it('restores only missing, enabled, non-conflicting SDK sessions without deleting disabled history', async () => {
+      const enabled = { cli: true, app: true };
+      const store = new CostHistoryService(tmpDir, () => 90, source => enabled[source], async id => id !== 'blocked');
+      const cli = sessionInfoToSnapshot(makeSessionInfo({ source: 'cli', sessionId: 'cli' }));
+      const app = { ...cli, source: 'app' as const, sessionId: 'app' };
+      await store.persistSdk([cli, app, { ...app, sessionId: 'blocked' }, { ...cli, sessionId: 'live' }]);
+      const restored = async () => (await store.archivedSdk(0, new Set(['live']))).map(s => s.sessionId).sort();
+      enabled.cli = false;
+      expect(await restored()).toEqual(['app']);
+      enabled.app = false;
+      expect(await restored()).toEqual([]);
+      enabled.cli = true;
+      expect(await restored()).toEqual(['cli']);
+      enabled.app = true;
+      expect(await restored()).toEqual(['app', 'cli']);
+    });
+
+    it('does not overwrite a saved session when its source is disabled before a queued write runs', async () => {
+      let enabled = true;
+      const store = new CostHistoryService(tmpDir, () => 90, () => enabled, async () => true);
+      const row = sessionInfoToSnapshot(makeSessionInfo({ source: 'cli' }));
+      await store.persistSdk([row]);
+      const pending = store.persistSdk([{ ...row, totalCost: 99 }]);
+      enabled = false;
+      await pending;
+      enabled = true;
+      expect(await store.archivedSdk(0, new Set())).toMatchObject([{ totalCost: row.totalCost }]);
     });
 
     it('creates current.json with today\'s sessions', async () => {

@@ -52,11 +52,26 @@ it('matches only unique SDK chat spans and never copies charges or mutates calls
   expect(reader.match('cli', calls).size).toBe(0);
 });
 
-it('limits backfill, waits for complete lines and drops stale matches after rewrite or removal', async () => {
-  fs.writeFileSync(file, line + 'x'.repeat(8 * 1024 * 1024) + '\n' + line.slice(0, 80));
+it('reads only the last 8 MiB, including a record starting exactly at the boundary', async () => {
+  const app = line.replace('"cli"', '"app"');
+  const padding = 8 * 1024 * 1024 - Buffer.byteLength(app);
+  fs.writeFileSync(file, line + app + ' '.repeat(padding - 1) + '\n');
   expect(await reader.refresh()).toContain('Partial');
   expect(reader.match('cli', calls).size).toBe(0);
+  expect(reader.match('app', calls).size).toBe(1);
+});
+
+it('waits for a complete record across incremental reads', async () => {
+  fs.writeFileSync(file, line.slice(0, 80));
+  await reader.refresh();
+  expect(reader.match('cli', calls).size).toBe(0);
   fs.appendFileSync(file, line.slice(80));
+  await reader.refresh();
+  expect(reader.match('cli', calls).size).toBe(1);
+});
+
+it('drops old matches on rewrite and removal while recovering after malformed lines', async () => {
+  fs.writeFileSync(file, line);
   await reader.refresh();
   expect(reader.match('cli', calls).size).toBe(1);
   fs.writeFileSync(file, 'invalid\n' + line.replace('"cli"', '"app"'));
@@ -66,6 +81,29 @@ it('limits backfill, waits for complete lines and drops stale matches after rewr
   fs.unlinkSync(file);
   expect(await reader.refresh()).toContain('unavailable');
   expect(reader.match('app', calls).size).toBe(0);
+});
+
+it('rejects invalid timestamps and negative durations', async () => {
+  for (const endTime of [null, [101], [101, 1e9], [99, 0]]) {
+    fs.appendFileSync(file, JSON.stringify({ ...span, endTime }) + '\n');
+    await reader.refresh();
+    expect(reader.match('cli', calls).size).toBe(0);
+  }
+});
+
+it('clears stale matches when a larger file replaces the exporter', async () => {
+  fs.writeFileSync(file, line);
+  await reader.refresh();
+  expect(reader.match('cli', calls).size).toBe(1);
+  fs.renameSync(file, file + '.old');
+  try {
+    fs.writeFileSync(file, line.replace('"cli"', '"app"') + ' '.repeat(4096));
+    await reader.refresh();
+    expect(reader.match('cli', calls).size).toBe(0);
+    expect(reader.match('app', calls).size).toBe(1);
+  } finally {
+    fs.unlinkSync(file + '.old');
+  }
 });
 
 it('links only verified tool and subagent spans without changing charges, grouping or cached calls', async () => {
@@ -98,13 +136,6 @@ it('links only verified tool and subagent spans without changing charges, groupi
   expect(after.byTool).toEqual(before.byTool);
   expect(JSON.stringify(after)).not.toContain('private');
   expect(spans[0].sdkTrace).toBeUndefined();
-  fs.renameSync(file, file + '.old');
-  try {
-    fs.writeFileSync(file, line.replace('"cli"', '"app"') + ' '.repeat(4096));
-    await reader.refresh();
-    expect(reader.match('cli', calls).size).toBe(0);
-    expect(reader.match('app', calls).size).toBe(1);
-  } finally {
-    fs.unlinkSync(file + '.old');
-  }
+  const [unrelated] = reader.enrich('cli', [{ ...spans[0], sdkAgentId: 'different' }]);
+  expect(unrelated.sdkTrace?.agentSpanId).toBeUndefined();
 });

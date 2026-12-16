@@ -161,6 +161,7 @@ export class SdkUsageRepository {
     }
     if (malformed) reasons.push(`${malformed} malformed or oversized log records`);
     if (usage.preview.skipped) reasons.push(`${usage.preview.skipped} usage records have unverified identity`);
+    if (usage.conflicting) reasons.push('Conflicting metrics for the same usage ID');
     tools.attach(calls);
     if (compactions.size) {
       const owners = new Map<string, UsageCall | null>();
@@ -206,6 +207,10 @@ export class SdkUsageRepository {
         && !fork && !usage.preview.inherited && checkpoint === captured && captured > 0;
       if (!lag && session.indexedRows !== null && session.indexedRows > 0 && session.indexedRows !== calls.length) {
         reasons.push('Event and index call counts differ');
+      }
+      if (session.indexedRows === calls.length && session.indexedNanoAiu != null
+        && calls.every(call => call.nanoAiu !== null) && session.indexedNanoAiu !== captured) {
+        reasons.push('Event and index credit totals differ');
       }
       return { source: 'events', calls, partial: reasons.length > 0, reasons };
     }

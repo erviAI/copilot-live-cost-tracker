@@ -18,6 +18,7 @@ interface IndexRow {
   id: string;
   rows: number;
   latest: string | null;
+  nanoAiu: number | null;
 }
 
 interface LogSummary {
@@ -38,6 +39,7 @@ export interface DiscoveredSession {
   usageRecords: number | null;
   partial: boolean;
   indexedRows: number | null;
+  indexedNanoAiu?: number | null;
   hasLifetimeUsage: boolean;
   eventUsage: EventUsagePreview | null;
   indexUsage: UsagePreview | null;
@@ -163,7 +165,7 @@ export class SessionDiscovery {
     }
   }
 
-  private async rows<T>(name: string, sql: string, diagnostics: string[], label = name, id?: string): Promise<T[] | null> {
+  private async rows<T>(name: string, sql: string | ((hasCredits: boolean) => string), diagnostics: string[], label = name, id?: string): Promise<T[] | null> {
     const file = path.join(this.home, name);
     if (!fs.existsSync(file)) {
       diagnostics.push(`${label}: not found`);
@@ -173,10 +175,17 @@ export class SessionDiscovery {
     try {
       const db = await openDatabase(file);
       try {
-        schema = name === 'data.db'
-          ? (await db.get<{ user_version: number }>('PRAGMA user_version', []))?.user_version
-          : (await db.get<{ version: number }>('SELECT version FROM schema_version', []))?.version;
-        const rows = await db.all<T>(sql, id ? [id] : []);
+        let hasCredits = false;
+        if (name === 'data.db') {
+          schema = (await db.get<{ user_version: number }>('PRAGMA user_version', []))?.user_version;
+        } else {
+          const info = await db.get<{ version: number; credits: number }>(`
+            SELECT version, EXISTS(SELECT 1 FROM pragma_table_info('assistant_usage_events')
+              WHERE name = 'total_nano_aiu') AS credits FROM schema_version`, []);
+          schema = info?.version;
+          hasCredits = info?.credits === 1;
+        }
+        const rows = await db.all<T>(typeof sql === 'string' ? sql : sql(hasCredits), id ? [id] : []);
         diagnostics.push(`${label}: schema ${schema}, ${rows.length} sessions`);
         return rows;
       } finally {
@@ -212,8 +221,10 @@ export class SessionDiscovery {
     const appRows = await this.rows<AppRow>('data.db', `
       SELECT id, session_type, execution_location, updated_at, total_nano_aiu > 0 AS hasUsage FROM sessions
       ${target ? 'WHERE id = ?' : ''}`, diagnostics, 'data.db', target);
-    const indexRows = await this.rows<IndexRow>('session-store.db', `
-      SELECT session_id AS id, COUNT(*) AS rows, MAX(created_at) AS latest
+    const indexRows = await this.rows<IndexRow>('session-store.db', hasCredits => `
+      SELECT session_id AS id, COUNT(*) AS rows, MAX(created_at) AS latest,
+        ${hasCredits ? `CASE WHEN MIN(typeof(total_nano_aiu) = 'integer' AND total_nano_aiu >= 0)
+          THEN TOTAL(total_nano_aiu) END` : 'NULL'} AS nanoAiu
       FROM assistant_usage_events ${target ? 'WHERE session_id = ?' : ''} GROUP BY session_id`, diagnostics, 'session-store.db', target);
     const indexMetrics = INDEX_FIELDS.map(([key, column]) => `
       SUM(CASE WHEN typeof(${column}) = 'integer' AND ${column} >= 0
@@ -300,14 +311,16 @@ export class SessionDiscovery {
           return;
         }
         const indexed = index.get(id);
+        const indexedNanoAiu = usageNumber(indexed?.nanoAiu);
         sessions.push({
           id, source: cli ? 'CLI' : 'App',
           latest: Math.max(log?.latest ?? 0, timestamp(indexed?.latest), timestamp(app?.updated_at)),
           lastEvent: log?.lastEvent ?? null, usageRecords: log?.usageRecords ?? null,
           partial: log?.partial ?? false, indexedRows: indexRows ? indexed?.rows ?? 0 : null,
+          indexedNanoAiu,
           hasLifetimeUsage: appChat && app?.hasUsage === 1,
           eventUsage: log?.usage ?? null, indexUsage: indexUsage.get(id) ?? null, eventCalls: log?.calls ?? [],
-          revision: `${logRevision}:${indexed?.rows ?? 'none'}:${indexed?.latest ?? 'none'}`,
+          revision: `${logRevision}:${indexed?.rows ?? 'none'}:${indexed?.latest ?? 'none'}:${indexedNanoAiu}`,
         });
       } catch (error) {
         unreadable++;

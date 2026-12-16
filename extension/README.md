@@ -169,7 +169,9 @@ for **Tracker readiness**, exclusion reasons and up to 20 recent calls.
 Never sum them: they can represent the same calls.
 
 Full accounting reads are limited to 32 MiB and 10,000 calls. Incomplete logs,
-unresolved compactions and index-only sessions are excluded. Even when an
+unresolved compactions and index-only sessions are excluded. The tracker also
+excludes conflicting reports for the same usage ID or different complete credit
+totals for equal call counts. Missing indexed credits do not count as zero. Even when an
 older index total matches the session checkpoint, individual rows may be
 inherited. A resumed session can appear before its index catches up when
 the verified event total agrees with the checkpoint.
