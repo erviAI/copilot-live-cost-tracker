@@ -3,7 +3,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import { CostHistoryService } from '../src/services/CostHistoryService.js';
-import { bucketSessionsByDay, sessionsToDailyAggregate } from '../src/domain/dailyAggregation.js';
+import { bucketSessionsByDay, sessionsToDailyAggregate, sessionInfoToSnapshot } from '../src/domain/dailyAggregation.js';
 import type { SessionInfo, ModelCost, DailyAggregate } from '../src/domain/models.js';
 
 /** Build the per-day aggregate map that CostHistoryService.persist() expects. */
@@ -67,6 +67,27 @@ describe('CostHistoryService', () => {
   });
 
   describe('persist', () => {
+    it('keeps corrected SDK days separate, strips titles, and restores only missing enabled sessions after restart', async () => {
+      let cli = true;
+      const open = () => new CostHistoryService(tmpDir, () => 90, source => source === 'app' || cli,
+        async id => id !== 'blocked');
+      const store = open();
+      const yesterday = Date.now() - 86400000;
+      const row = sessionInfoToSnapshot(makeSessionInfo({ source: 'cli', startedAt: yesterday }));
+      const app = { ...row, source: 'app' as const, sessionId: 'app' };
+      await store.persistSdk([row, { ...row, startedAt: yesterday - 86400000 }, app, { ...app, sessionId: 'blocked' }]);
+      const corrected = { ...row, totalCost: 0.1, byModel: [{ ...row.byModel[0], totalCost: 0.1 }] };
+      await store.persistSdk([corrected]);
+      const reopened = open();
+      expect(await reopened.archivedSdk(0, new Set(['app']))).toEqual([{ ...corrected, title: null, workspace: null }]);
+      cli = false;
+      expect((await reopened.archivedSdk(0, new Set())).map(s => s.sessionId)).toEqual(['app']);
+      cli = true;
+      expect(await reopened.archivedSdk(0, new Set())).toHaveLength(2);
+      expect(await reopened.getHistory()).toEqual([]);
+      expect(await reopened.getCurrentDay()).toBeNull();
+    });
+
     it('creates current.json with today\'s sessions', async () => {
       const session = makeSessionInfo();
       await service.persist(dayMap([session]));

@@ -1,17 +1,20 @@
 import * as vscode from 'vscode';
-import type { ISpanRepository, ISessionTitleResolver, ITurnLabelProvider, IToolCallProvider, ITurnTextProvider, ISpanResponseProvider, ICompactionSummaryProvider, ISessionLogProbe } from '../data/interfaces.js';
-import type { Span, DashboardData, SessionDetailData, DataSourceStatus, PeriodCost, RangePreset, RangeSummary, RecentPrompt, DailyAggregate, ModelDetailBreakdown, ToolCallSpan } from '../domain/models.js';
+import type { SessionTimeline } from '../domain/sessionTimeline.js';
+import type { SdkTraceReader } from '../data/SdkTraceReader.js';
+import type { ISpanRepository, ISessionTitleResolver, ITurnLabelProvider, IToolCallProvider, ITurnTextProvider, ISpanResponseProvider, ICompactionSummaryProvider, ISessionLogProbe, ISessionTimelineProvider } from '../data/interfaces.js';
+import type { Span, DashboardData, SessionDetailData, DataSourceStatus, PeriodCost, RangePreset, RangeSummary, RecentPrompt, DailyAggregate, ModelDetailBreakdown, ToolCallSpan, SessionSnapshot, TurnText } from '../domain/models.js';
 import type { CostDataSource } from '../config.js';
 import type { CostHistoryService } from './CostHistoryService.js';
-import { Aggregator } from '../domain/Aggregator.js';
-import { buildRangeSummary, periodCostToDailyAggregate, RANGE_PRESETS } from '../domain/rangeSummary.js';
-import { bucketSessionsByDay, sessionsToDailyAggregate } from '../domain/dailyAggregation.js';
+import { Aggregator, USD_PER_NANO_AIU } from '../domain/Aggregator.js';
+import { addDailyAggregates, buildRangeSummary, periodCostToDailyAggregate, RANGE_PRESETS } from '../domain/rangeSummary.js';
+import { aggregateSnapshots, bucketSessionsByDay, sessionsToDailyAggregate, sessionInfoToSnapshot, localDateString } from '../domain/dailyAggregation.js';
 import { freeHarnessSessionIds, isIgnoredAgent } from '../domain/filters.js';
 import { isSubagentSessionId } from '../domain/sessionIds.js';
 import { logger } from '../logger.js';
 
 /** How often session titles may be re-resolved from disk (ms). */
 const TITLE_RESCAN_MS = 60_000;
+type TrackingHistory = Pick<CostHistoryService, 'persist' | 'persistSdk' | 'archivedSdk' | 'getHistory' | 'getSessionSnapshot'>;
 
 /**
  * CostTrackingService orchestrates periodic polling of the database
@@ -28,8 +31,12 @@ export class CostTrackingService implements vscode.Disposable {
   private currentSessionId: string | null = null;
   private disposed = false;
   private polling = false;
+  private pollAgain = false;
+  private sdkRefreshPending = false;
+  private configVersion = 0;
+  private lastDataVersion = -1;
   private pollCount = 0;
-  private historyService: CostHistoryService | null = null;
+  private historyService: TrackingHistory | null = null;
   private historyScrapeInterval = 30;
   private getHistoryRetentionDays: () => number = () => 90;
   private lastTitleScanMs = 0;
@@ -37,6 +44,9 @@ export class CostTrackingService implements vscode.Disposable {
   /** In-flight session detail loads, keyed by response mode + session id. */
   private readonly detailLoads = new Map<string, Promise<SessionDetailData | null>>();
   private helperFilter: { probe: ISessionLogProbe; show: () => boolean } | null = null;
+  private sdkSpanRepo: ISpanRepository | null = null;
+  private sdkTexts: ITurnTextProvider | undefined;
+  private sdkTraces?: () => SdkTraceReader;
 
   constructor(
     private readonly spanRepo: ISpanRepository,
@@ -51,6 +61,56 @@ export class CostTrackingService implements vscode.Disposable {
     private readonly spanResponseProvider: ISpanResponseProvider | null = null,
     private readonly compactionSummaryProvider: ICompactionSummaryProvider | null = null
   ) {}
+
+  setSdkSpanRepository(repo: ISpanRepository, texts?: ITurnTextProvider, traces?: () => SdkTraceReader): void {
+    this.sdkSpanRepo = repo;
+    this.sdkTexts = texts;
+    this.sdkTraces = traces;
+  }
+
+  async getSessionTimeline(id: string, provider: ISessionTimelineProvider): Promise<SessionTimeline | null> {
+    const version = this.configVersion;
+    const session = this.lastData?.recentSessions.find(s => s.sessionId === id);
+    if (!session?.source || version !== this.lastDataVersion) return null;
+    if (session.source === 'harness') {
+      const timeline = await provider.getSessionTimeline(id);
+      return version === this.configVersion ? timeline : null;
+    }
+    const spans = await this.sdkSpanRepo?.getSpansForSession(id);
+    if (!spans?.length || version !== this.configVersion) return null;
+    const timeline = await provider.getSessionTimeline(id);
+    if (!timeline || version !== this.configVersion) return null;
+    const usd = spans.reduce((sum, span) => sum + (span.reportedNanoAiu ?? 0), 0) * USD_PER_NANO_AIU;
+    if (Math.abs(timeline.summary.usd - usd) > 1e-10 || Math.abs(timeline.summary.loggedUsd - usd) > 1e-10) return null;
+    const keys = new Map(spans.map(s => [s.sdkInteractionId, s.traceId]));
+    return { ...timeline, calls: timeline.calls.map(call => ({
+      ...call, turnId: call.turnId && !call.parent ? keys.get(call.turnId) ?? null : null,
+    })) };
+  }
+
+  private sdkSnapshots(spans: Span[]): SessionSnapshot[] {
+    const byDay = new Map<string, Span[]>();
+    for (const span of spans) {
+      if (span.source !== 'cli' && span.source !== 'app') continue;
+      const date = localDateString(span.startTimeMs);
+      const bucket = byDay.get(date) ?? [];
+      bucket.push(span);
+      byDay.set(date, bucket);
+    }
+    return [...byDay.values()].flatMap(group =>
+      this.aggregator.buildSessions(group, new Map()).map(sessionInfoToSnapshot));
+  }
+
+  private async saveSdkHistory(spans?: Span[]): Promise<void> {
+    if (!this.historyService || !this.sdkSpanRepo) return;
+    const version = this.configVersion;
+    const cutoff = new Date();
+    cutoff.setHours(0, 0, 0, 0);
+    cutoff.setDate(cutoff.getDate() - this.getHistoryRetentionDays());
+    const calls = spans ?? await this.sdkSpanRepo.getSpansSince(cutoff.getTime());
+    const snapshots = this.sdkSnapshots(calls);
+    if (snapshots.length && version === this.configVersion) await this.historyService.persistSdk(snapshots);
+  }
 
   /** Resolve the summary text a conversation-compaction call produced. */
   async getCompactionSummary(spanId: string): Promise<string | null> {
@@ -84,7 +144,7 @@ export class CostTrackingService implements vscode.Disposable {
   }
 
   /** Attach a history service for periodic persistence */
-  setHistoryService(service: CostHistoryService, scrapeInterval: number, getRetentionDays?: () => number): void {
+  setHistoryService(service: TrackingHistory, scrapeInterval: number, getRetentionDays?: () => number): void {
     this.historyService = service;
     this.historyScrapeInterval = scrapeInterval;
     if (getRetentionDays) this.getHistoryRetentionDays = getRetentionDays;
@@ -119,7 +179,13 @@ export class CostTrackingService implements vscode.Disposable {
       if (!(await this.spanRepo.isAvailable())) return;
       const days = this.getHistoryRetentionDays();
       const since = Date.now() - days * 24 * 60 * 60 * 1000;
-      const spans = await this.spanRepo.getSpansSince(since);
+      const cutoff = new Date(since);
+      cutoff.setHours(0, 0, 0, 0);
+      const version = this.configVersion;
+      const all = await this.spanRepo.getSpansSince(cutoff.getTime());
+      if (version !== this.configVersion) return;
+      await this.saveSdkHistory(all);
+      const spans = all.filter(s => s.startTimeMs >= since && s.source !== 'cli' && s.source !== 'app');
       if (spans.length === 0) return;
 
       this.refreshTitlesIfStale();
@@ -189,6 +255,7 @@ export class CostTrackingService implements vscode.Disposable {
   async getRangeSummary(preset: RangePreset): Promise<RangeSummary> {
     const now = new Date();
     const days = RANGE_PRESETS[preset];
+    const version = this.configVersion;
 
     let history: Awaited<ReturnType<CostHistoryService['getHistory']>> = [];
     if (this.historyService) {
@@ -199,7 +266,44 @@ export class CostTrackingService implements vscode.Disposable {
       }
     }
 
-    const today = this.lastData
+    if (this.sdkSpanRepo) {
+      try {
+        const since = new Date(now);
+        since.setHours(0, 0, 0, 0);
+        since.setDate(since.getDate() - (days - 1));
+        const spans = await this.sdkSpanRepo.getSpansSince(since.getTime());
+        const snapshots = this.sdkSnapshots(spans);
+        const liveIds = new Set(snapshots.map(s => s.sessionId));
+        for (const day of history) for (const s of day.sessions ?? []) liveIds.add(s.sessionId);
+        if (this.historyService) {
+          try {
+            snapshots.push(...await this.historyService.archivedSdk(since.getTime(), liveIds));
+          } catch (error) {
+            logger.warn('Archived SDK history unavailable:', error);
+          }
+        }
+        const byDay = new Map<string, SessionSnapshot[]>();
+        for (const snapshot of snapshots) {
+          const date = localDateString(snapshot.startedAt);
+          if (date === toLocalDate(now)) continue;
+          const bucket = byDay.get(date) ?? [];
+          bucket.push(snapshot);
+          byDay.set(date, bucket);
+        }
+        const merged = new Map(history.map(day => [day.date, day]));
+        for (const [date, daySnapshots] of byDay) {
+          const sdkDay = aggregateSnapshots(date, daySnapshots);
+          const existing = merged.get(date);
+          merged.set(date, existing ? addDailyAggregates(existing, sdkDay) : sdkDay);
+        }
+        history = [...merged.values()];
+      } catch (err) {
+        logger.warn('SDK range history unavailable:', err);
+      }
+    }
+    if (version !== this.configVersion) return this.getRangeSummary(preset);
+
+    const today = this.lastData && this.lastDataVersion === version
       ? periodCostToDailyAggregate(this.lastData.today, toLocalDate(now))
       : null;
 
@@ -216,10 +320,12 @@ export class CostTrackingService implements vscode.Disposable {
    * load instead of queueing up on the single SQLite worker until they time out.
    */
   getSessionDetail(sessionId: string, includeResponses = false): Promise<SessionDetailData | null> {
-    const key = `${includeResponses ? 'r' : 'n'}:${sessionId}`;
+    const key = `${this.configVersion}:${includeResponses ? 'r' : 'n'}:${sessionId}`;
     const inFlight = this.detailLoads.get(key);
     if (inFlight) return inFlight;
+    const version = this.configVersion;
     const load = this.loadSessionDetail(sessionId, includeResponses)
+      .then(detail => version === this.configVersion ? detail : null)
       .finally(() => this.detailLoads.delete(key));
     this.detailLoads.set(key, load);
     return load;
@@ -238,6 +344,23 @@ export class CostTrackingService implements vscode.Disposable {
       return this.historicSessionDetail(sessionId);
     }
     try {
+      const sdk = spans.some(span => span.source === 'cli' || span.source === 'app');
+      if (sdk) {
+        const traces = this.sdkTraces?.();
+        const sdkTraceStatus = await traces?.refresh();
+        if (traces) spans = traces.enrich(sessionId, spans);
+        const texts = await this.sdkTexts?.getTurnTexts(sessionId).catch(error => {
+          logger.warn('SDK interaction text unavailable:', error);
+          return undefined;
+        });
+        const matched = new Map<string, TurnText>();
+        for (const span of spans) {
+          const text = span.sdkInteractionId && texts?.get(span.sdkInteractionId);
+          if (text) matched.set(span.traceId, text);
+        }
+        const detail = this.aggregator.aggregateSessionDetail(sessionId, spans, undefined, undefined, matched);
+        return { ...detail, usageOnly: true, sdkTraceStatus };
+      }
       // Independent best-effort lookups; run them together so the modal waits
       // on the slowest rather than the sum.
       const [turnLabels, toolSpans, turnTexts, spanResponses] = await Promise.all([
@@ -248,7 +371,8 @@ export class CostTrackingService implements vscode.Disposable {
           ? this.spanResponseProvider?.getSpanResponses(sessionId).catch(() => undefined)
           : undefined,
       ]);
-      return this.aggregator.aggregateSessionDetail(sessionId, spans, turnLabels, toolSpans, turnTexts, spanResponses);
+      const detail = this.aggregator.aggregateSessionDetail(sessionId, spans, turnLabels, toolSpans, turnTexts, spanResponses);
+      return detail;
     } catch (err) {
       logger.error('getSessionDetail error:', err);
       return null;
@@ -310,6 +434,7 @@ export class CostTrackingService implements vscode.Disposable {
       if (!detail) return [];
       const prompts: RecentPrompt[] = detail.turns.map(turn => ({ ...turn, sessionId, sessionTitle: title }));
       prompts.sort((a, b) => b.startTimeMs - a.startTimeMs);
+      if (prompts.length && detail.sdkTraceStatus) prompts[0].sdkTraceStatus = detail.sdkTraceStatus;
       return prompts;
     } catch (err) {
       logger.warn('getSessionTurns: session detail failed:', err);
@@ -339,8 +464,9 @@ export class CostTrackingService implements vscode.Disposable {
 
   private async poll(): Promise<void> {
     if (this.disposed) return;
-    if (this.polling) return; // Skip if a previous poll is still in flight
+    if (this.polling) return;
     this.polling = true;
+    const version = this.configVersion;
 
     try {
       // Get spans for the past 7 days (enough for all dashboard sections)
@@ -366,14 +492,16 @@ export class CostTrackingService implements vscode.Disposable {
               ? filterDaysCoveredByTraces(raw, traceSpans.filter(s => !s.source))
               : raw;
           }
+          if (version !== this.configVersion || this.disposed) return;
         } catch (err) {
           logger.warn('Backfill error (continuing):', err);
         }
       }
 
       // Determine data source status
+      if (version !== this.configVersion || this.disposed) return;
       let dataSourceStatus: DataSourceStatus;
-      if (tracesAvailable && traceSpans.length > 0) {
+      if (traceSpans.some(s => s.source !== 'cli' && s.source !== 'app')) {
         dataSourceStatus = { source: 'agent-traces', agentTracesAvailable: true };
       } else if (backfillSpans.length > 0) {
         dataSourceStatus = {
@@ -381,6 +509,8 @@ export class CostTrackingService implements vscode.Disposable {
           agentTracesAvailable: false,
           message: 'Using debug-logs fallback. Cache write data will be missing. Enable agent-traces.db for accurate cost tracking.',
         };
+      } else if (traceSpans.length > 0) {
+        dataSourceStatus = { source: 'sdk', agentTracesAvailable: false };
       } else {
         dataSourceStatus = {
           source: 'none',
@@ -392,6 +522,7 @@ export class CostTrackingService implements vscode.Disposable {
       if (!tracesAvailable && backfillSpans.length === 0) {
         logger.warn('No data sources available (agent-traces.db not found, no debug logs)');
         this.lastData = this.emptyDashboard(dataSourceStatus);
+        this.lastDataVersion = version;
         this._onDidUpdate.fire(this.lastData);
         return;
       }
@@ -401,6 +532,7 @@ export class CostTrackingService implements vscode.Disposable {
       if (spans.length === 0) {
         logger.info('No spans found in last 7 days');
         this.lastData = this.emptyDashboard(dataSourceStatus);
+        this.lastDataVersion = version;
         this._onDidUpdate.fire(this.lastData);
         return;
       }
@@ -409,6 +541,7 @@ export class CostTrackingService implements vscode.Disposable {
 
       // Detect current session: most recent activity
       const helperSessions = await this.findHelperSessions(spans);
+      if (version !== this.configVersion || this.disposed) return;
       this.currentSessionId = this.detectCurrentSession(spans, helperSessions);
 
       // First paint shows costs straight away; resolving titles walks every
@@ -421,6 +554,7 @@ export class CostTrackingService implements vscode.Disposable {
         provisional.dataSourceStatus = dataSourceStatus;
         provisional.titlesPending = true;
         this.lastData = provisional;
+        this.lastDataVersion = version;
         this._onDidUpdate.fire(provisional);
       }
 
@@ -432,17 +566,24 @@ export class CostTrackingService implements vscode.Disposable {
       const sessionWorkspaces = await this.titleResolver.getAllWorkspaces();
 
       const toolStats = tracesAvailable ? await this.fetchToolStats(sevenDaysAgo) : undefined;
+      if (version !== this.configVersion || this.disposed) return;
 
       // Build dashboard
       this.lastData = this.aggregator.buildDashboard(spans, titles, this.currentSessionId, sessionWorkspaces, toolStats, helperSessions);
       this.lastData.dataSourceStatus = dataSourceStatus;
+      this.lastDataVersion = version;
       this._onDidUpdate.fire(this.lastData);
 
       // Periodically scrape to history files
       this.pollCount++;
       if (this.historyService && this.pollCount % this.historyScrapeInterval === 0) {
-        const dayAggregates = this.buildDayAggregates(spans, titles, sessionWorkspaces, toolStats);
+        const dayAggregates = this.buildDayAggregates(
+          spans.filter(s => s.source !== 'cli' && s.source !== 'app'), titles, sessionWorkspaces, toolStats);
         void this.historyService.persist(dayAggregates);
+      }
+      if (this.historyService && (this.pollCount % this.historyScrapeInterval === 0 || this.sdkRefreshPending)) {
+        this.sdkRefreshPending = false;
+        void this.saveSdkHistory().catch(error => logger.warn('SDK history scrape failed:', error));
       }
     } catch (err) {
       // Log but don't crash — the extension should be resilient
@@ -450,17 +591,22 @@ export class CostTrackingService implements vscode.Disposable {
       // If we have never produced data, surface the failure in the UI instead of
       // leaving it stuck on the initial "Loading…" / "Waiting for data" state.
       // (When we already have good data, keep showing it through transient errors.)
-      if (!this.lastData) {
+      if (!this.lastData && version === this.configVersion && !this.disposed) {
         const dataSourceStatus: DataSourceStatus = {
           source: 'none',
           agentTracesAvailable: false,
           message: this.describePollError(err),
         };
         this.lastData = this.emptyDashboard(dataSourceStatus);
+        this.lastDataVersion = version;
         this._onDidUpdate.fire(this.lastData);
       }
     } finally {
       this.polling = false;
+      if (this.pollAgain && !this.disposed) {
+        this.pollAgain = false;
+        void this.poll();
+      }
     }
   }
 
@@ -515,7 +661,7 @@ export class CostTrackingService implements vscode.Disposable {
   }
 
   private getUnavailableGuidance(): string {
-    return `Cost tracking reads OpenTelemetry trace databases, which VS Code only writes when tracing is enabled.\n\nTo fix this:\n1. Run "Copilot Live Cost & Token Tracker: Enable OpenTelemetry Tracing", or enable the settings yourself:\n   - "github.copilot.chat.otel.dbSpanExporter.enabled" for Copilot Chat\n   - "chat.agentHost.otel.dbSpanExporter.enabled" for Copilot harness sessions (Agents view)\n2. Run a Copilot session\n3. Restart VS Code if no data appears\n\nExpected locations:\n- Copilot Chat: <VS Code user data>/User/globalStorage/github.copilot-chat/agent-traces.db\n- Copilot harness: <VS Code user data>/agent-host/otel/agent-host-traces.db`;
+    return `No verified usage in the last seven days.\n\nCLI and desktop App: No exporter is required. Enable copilotLiveCostTracker.sdk.diagnostics.enabled to check missing, partial or index-only sessions.\n\nVS Code Chat and Agents: Run "Copilot Live Cost & Token Tracker: Enable OpenTelemetry Tracing", then start a session. Restart VS Code if no data appears.\n\nExpected locations:\n- Copilot Chat: <VS Code user data>/User/globalStorage/github.copilot-chat/agent-traces.db\n- Copilot harness: <VS Code user data>/agent-host/otel/agent-host-traces.db`;
   }
 
   /**
@@ -533,7 +679,13 @@ export class CostTrackingService implements vscode.Disposable {
 
   /** Update polling interval when settings change */
   onConfigurationChanged(): void {
+    this.configVersion++;
+    this.sdkRefreshPending = true;
+    this.currentSessionId = null;
+    this.lastData = null;
     this.scheduleNext();
+    if (this.polling) this.pollAgain = true;
+    else void this.poll();
   }
 
   /** Flush history to disk (call on deactivation) */

@@ -65,6 +65,20 @@ Adding a new model's pricing is an Open/Closed change: edit
 5. Periodically, `CostHistoryService` scrapes the snapshot to disk so data
    survives `agent-traces.db` resets.
 
+The independently switchable CLI and desktop App sources default on and share `SessionDiscovery` and
+`SdkUsageRepository`. `SdkSpanRepository` adapts complete, owned event calls to
+the aggregator, rejecting native trace overlaps. The SDK index corroborates
+usage but is never a second ledger. Detail reads target one session and
+share in-flight accounting reads by revision. SDK snapshots are stored in `cost-history/sdk.json` separately
+from the monotonic Chat/harness files. Range reads combine disjoint daily
+totals, preferring live SDK data over archived sessions and respecting toggles.
+`SdkTraceReader` runs only on demand for eligible CLI/App details and opt-in
+diagnostics. Its bounded JSONL cursor supplies trace metadata by session and request ID,
+never spans to the accounting pipeline or payloads to history.
+`SdkToolEvents` joins execution metadata to the requesting usage record by
+tool and API call IDs. Explicit ownership takes precedence over time-based
+tool attribution; no tool payloads are retained.
+
 ## Reading native SQLite
 
 `better-sqlite3` is a native module compiled against Node's ABI, which differs
@@ -84,8 +98,9 @@ by `data/identifiers.ts` to prevent path traversal.
 
 ## Token story
 
-A harness session's modal shows a per-call chart built from its
-`events.jsonl`, separate from the span pipeline above.
+Harness, CLI and App session modals can show a per-call chart built from
+`events.jsonl`, separate from the span pipeline above. CLI and App stories
+are shown only when their logged and total cost match verified usage.
 
 - `domain/SessionTimelineBuilder.ts` turns log events into a `SessionTimeline`
   (`domain/sessionTimeline.ts`). It takes one event at a time and has no I/O.

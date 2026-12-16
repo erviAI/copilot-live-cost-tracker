@@ -27,14 +27,58 @@ export class CostHistoryService {
   private readonly dailyDir: string;
   private readonly currentPath: string;
   private initialized = false;
+  private sdkWrites = Promise.resolve();
 
   constructor(
     globalStoragePath: string,
-    private readonly getRetentionDays: () => number
+    private readonly getRetentionDays: () => number,
+    private readonly sdkEnabled: (source: 'cli' | 'app') => boolean = () => false,
+    private readonly canRestore: (id: string) => Promise<boolean> = async () => false,
   ) {
     this.historyDir = path.join(globalStoragePath, 'cost-history');
     this.dailyDir = path.join(this.historyDir, 'daily');
     this.currentPath = path.join(this.historyDir, 'current.json');
+  }
+
+  private async readSdk(): Promise<SessionSnapshot[]> {
+    try {
+      const rows: SessionSnapshot[] = JSON.parse(await fs.readFile(path.join(this.historyDir, 'sdk.json'), 'utf8'));
+      const cutoff = new Date();
+      cutoff.setHours(0, 0, 0, 0);
+      cutoff.setDate(cutoff.getDate() - this.getRetentionDays());
+      return rows.filter(row => (row.source === 'cli' || row.source === 'app') && row.startedAt >= cutoff.getTime());
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
+      throw error;
+    }
+  }
+
+  /** Replace whole sessions, including days removed by a log correction. Never max-merge SDK costs. */
+  persistSdk(snapshots: SessionSnapshot[]): Promise<void> {
+    this.sdkWrites = this.sdkWrites.then(async () => {
+      const prior = await this.readSdk();
+      const incoming = snapshots.filter(s => (s.source === 'cli' || s.source === 'app') && this.sdkEnabled(s.source));
+      const replaced = new Set(incoming.map(s => s.sessionId));
+      const rows = prior.filter(s => !replaced.has(s.sessionId));
+      for (const snapshot of incoming) rows.push({ ...snapshot, title: null, workspace: null });
+      await this.ensureDirectories();
+      await this.atomicWrite(path.join(this.historyDir, 'sdk.json'), rows);
+    }).catch(error => logger.error('SDK history write failed:', error));
+    return this.sdkWrites;
+  }
+
+  async archivedSdk(since: number, liveIds: ReadonlySet<string>): Promise<SessionSnapshot[]> {
+    if (!this.sdkEnabled('cli') && !this.sdkEnabled('app')) return [];
+    await this.sdkWrites;
+    const allowed = new Map<string, boolean>();
+    const rows: SessionSnapshot[] = [];
+    for (const row of await this.readSdk()) {
+      if (row.startedAt < since || liveIds.has(row.sessionId)
+        || (row.source !== 'cli' && row.source !== 'app') || !this.sdkEnabled(row.source)) continue;
+      if (!allowed.has(row.sessionId)) allowed.set(row.sessionId, await this.canRestore(row.sessionId));
+      if (allowed.get(row.sessionId)) rows.push(row);
+    }
+    return rows;
   }
 
   /** Ensure directories exist. Called lazily on first write. */
@@ -112,6 +156,12 @@ export class CostHistoryService {
    */
   async prune(): Promise<void> {
     try {
+      try {
+        await fs.access(path.join(this.historyDir, 'sdk.json'));
+        await this.persistSdk([]);
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+      }
       const retentionDays = this.getRetentionDays();
       const cutoff = new Date();
       cutoff.setDate(cutoff.getDate() - retentionDays);

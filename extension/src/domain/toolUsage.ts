@@ -67,6 +67,7 @@ export function toolUsageFromSpans(
 
 /** Minimal shape needed to bind a tool call to the model call that requested it. */
 interface Bindable {
+  requestedBySpanId?: string;
   spanId: string;
   parentSpanId: string | null;
   startTimeMs: number;
@@ -93,6 +94,12 @@ export function bindToolsToModelCalls<C extends Bindable, T extends Bindable>(
   const bound = new Map<string, T[]>();
   const unbound: T[] = [];
   for (const tool of tools) {
+    if (tool.requestedBySpanId) {
+      const group = bound.get(tool.requestedBySpanId) ?? [];
+      group.push(tool);
+      bound.set(tool.requestedBySpanId, group);
+      continue;
+    }
     const candidates = byParent.get(tool.parentSpanId ?? '') ?? [];
     let chosen: C | null = null;
     for (const c of candidates) {

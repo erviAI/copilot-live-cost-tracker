@@ -1,4 +1,5 @@
 import * as path from 'path';
+import * as fs from 'fs';
 import type { ISpanRepository, ITurnLabelProvider, IToolCallProvider, ICompactionSummaryProvider } from './interfaces.js';
 import type { Span, SpanSource, ToolCallSpan } from '../domain/models.js';
 import { extractAssistantText } from './assistantText.js';
@@ -272,6 +273,13 @@ export class AgentTracesRepository implements ISpanRepository, ITurnLabelProvide
       this.db = await openDatabase(this.dbPath);
     }
     return this.db;
+  }
+
+  async hasChatSession(id: string): Promise<boolean> {
+    if (!fs.existsSync(this.dbPath)) return false;
+    const db = await this.getDb();
+    return !!await db.get(`SELECT 1 FROM spans WHERE operation_name = 'chat'
+      AND (chat_session_id = ? OR conversation_id = ?) LIMIT 1`, [id, id]);
   }
 
   async isAvailable(): Promise<boolean> {

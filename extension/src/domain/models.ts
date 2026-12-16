@@ -6,8 +6,9 @@
 /**
  * Where a span was recorded. Absent means built-in Copilot Chat
  * (`agent-traces.db`); `harness` is the Copilot harness / VS Code Agent Host.
+ * CLI and App records are usage evidence, not OpenTelemetry spans.
  */
-export type SpanSource = 'harness';
+export type SpanSource = 'harness' | 'cli' | 'app';
 
 /** Raw span data from agent-traces.db */
 export interface Span {
@@ -28,7 +29,7 @@ export interface Span {
    * {@link CostCalculator.resolveCacheWriteTokens}.
    */
   cacheWriteTokens: number | null;
-  reasoningTokens: number;
+  reasoningTokens: number | null;
   startTimeMs: number;
   endTimeMs: number;
   ttftMs: number | null;
@@ -52,6 +53,11 @@ export interface Span {
   toolResult?: string | null;
   /** Recording source; absent for built-in Copilot Chat. */
   source?: SpanSource;
+  sdkInteractionId?: string | null;
+  sdkRequestId?: string;
+  sdkTrace?: SdkTrace;
+  sdkAgentId?: string | null;
+  sdkTools?: ToolCallSpan[];
   /**
    * AI credits Copilot reported for this call, in nano-AIU
    * (`github.copilot.nano_aiu` / `copilot_chat.copilot_usage_nano_aiu`).
@@ -170,6 +176,9 @@ export interface ToolUsageStat {
  * enough to bind a tool back to the model call that requested it.
  */
 export interface ToolCallSpan {
+  sdkToolId?: string;
+  sdkTrace?: SdkTrace;
+  requestedBySpanId?: string;
   spanId: string;
   traceId: string;
   parentSpanId: string | null;
@@ -215,7 +224,7 @@ export interface DailyBucket {
 
 /** Status of the cost data source */
 export interface DataSourceStatus {
-  source: 'agent-traces' | 'debug-logs' | 'none';
+  source: 'agent-traces' | 'debug-logs' | 'sdk' | 'none';
   agentTracesAvailable: boolean;
   message?: string;
 }
@@ -266,8 +275,19 @@ export interface BudgetState {
   weeklyLevel: 'ok' | 'warning' | 'limit';
 }
 
+/** Optional native metadata; never replaces the interaction or accounting IDs. */
+export interface SdkTrace {
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
+  durationMs: number;
+  agentSpanId?: string;
+  subagent?: boolean;
+}
+
 /** Individual span detail within a turn */
 export interface SpanDetail {
+  sdkTrace?: SdkTrace;
   spanId: string;
   traceId: string;
   agentName: string | null;
@@ -276,7 +296,7 @@ export interface SpanDetail {
   outputTokens: number;
   cachedTokens: number;
   cacheWriteTokens: number;
-  reasoningTokens: number;
+  reasoningTokens: number | null;
   totalCost: number;
   durationMs: number;
   /**
@@ -338,6 +358,8 @@ export interface TurnCost {
 
 /** A tool / function invocation within a turn (operation_name = 'execute_tool'). */
 export interface ToolCall {
+  sdkTrace?: SdkTrace;
+  requestedBySpanId?: string;
   spanId: string;
   traceId: string;
   /** Span id of the owning agent (invoke_agent); used to bind tools to model calls. */
@@ -371,6 +393,7 @@ export interface ModelDetailBreakdown extends ModelCost {
 
 /** Full session detail data returned on expand */
 export interface SessionDetailData {
+  sdkTraceStatus?: string;
   sessionId: string;
   turns: TurnCost[];
   byModel: ModelDetailBreakdown[];
@@ -386,10 +409,13 @@ export interface SessionDetailData {
    * In that case `turns` is empty and only the per-model breakdown is available.
    */
   historic?: boolean;
+  /** SDK usage records are not OpenTelemetry traces. */
+  usageOnly?: boolean;
 }
 
 /** A single user prompt across recent sessions, with its session context. */
 export interface RecentPrompt extends TurnCost {
+  sdkTraceStatus?: string;
   sessionId: string;
   sessionTitle: string;
 }
@@ -448,6 +474,7 @@ export interface WorkspaceCost {
 
 /** Per-session snapshot stored in current.json (today's sessions) */
 export interface SessionSnapshot {
+  source?: SpanSource;
   sessionId: string;
   title: string | null;
   workspace: string | null;

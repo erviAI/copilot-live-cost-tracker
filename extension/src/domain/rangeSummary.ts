@@ -8,6 +8,48 @@ import type {
 } from './models.js';
 import { sumToolUsage } from './toolUsage.js';
 
+/** Combine disjoint origins for the same day without merging their session identities. */
+export function addDailyAggregates(a: DailyAggregate, b: DailyAggregate): DailyAggregate {
+  if (a.date !== b.date) throw new Error('Cannot combine different days');
+  const models = new Map(a.byModel.map(model => [model.model, { ...model }]));
+  for (const model of b.byModel) {
+    const prior = models.get(model.model);
+    if (!prior) models.set(model.model, { ...model });
+    else {
+      prior.calls += model.calls;
+      prior.inputTokens += model.inputTokens;
+      prior.outputTokens += model.outputTokens;
+      prior.cachedTokens += model.cachedTokens;
+      prior.cacheWriteTokens += model.cacheWriteTokens;
+      prior.totalCost += model.totalCost;
+    }
+  }
+  const workspaces = new Map(a.byWorkspace.map(workspace => [workspace.workspace, { ...workspace }]));
+  for (const workspace of b.byWorkspace) {
+    const prior = workspaces.get(workspace.workspace);
+    if (!prior) workspaces.set(workspace.workspace, { ...workspace });
+    else {
+      prior.totalCost += workspace.totalCost;
+      prior.modelTurns += workspace.modelTurns;
+      prior.sessionCount += workspace.sessionCount;
+    }
+  }
+  const tools = sumToolUsage([a.byTool, b.byTool]);
+  return {
+    date: a.date,
+    totalCost: a.totalCost + b.totalCost,
+    modelTurns: a.modelTurns + b.modelTurns,
+    inputTokens: a.inputTokens + b.inputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    cachedTokens: a.cachedTokens + b.cachedTokens,
+    cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
+    byModel: [...models.values()].sort((x, y) => y.totalCost - x.totalCost),
+    byWorkspace: [...workspaces.values()].sort((x, y) => y.totalCost - x.totalCost),
+    byTool: tools.length ? tools : undefined,
+    sessionCount: a.sessionCount + b.sessionCount,
+  };
+}
+
 /** Number of days each preset window spans (inclusive of today). */
 export const RANGE_PRESETS: Record<RangePreset, number> = {
   '7d': 7,

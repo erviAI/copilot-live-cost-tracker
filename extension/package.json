@@ -56,6 +56,12 @@
           "type": "webview",
           "id": "copilotLiveCostTracker.dashboard",
           "name": "Dashboard"
+        },
+        {
+          "id": "copilotLiveCostTracker.sessionDiagnostics",
+          "name": "CLI & App Diagnostics",
+          "when": "config.copilotLiveCostTracker.sdk.diagnostics.enabled",
+          "visibility": "collapsed"
         }
       ]
     },
@@ -63,6 +69,12 @@
       {
         "command": "copilotLiveCostTracker.refresh",
         "title": "Refresh Cost Data",
+        "category": "Copilot Live Cost & Token Tracker",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "copilotLiveCostTracker.refreshSessionDiagnostics",
+        "title": "Refresh CLI & App Diagnostics",
         "category": "Copilot Live Cost & Token Tracker",
         "icon": "$(refresh)"
       },
@@ -88,10 +100,21 @@
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "copilotLiveCostTracker.refreshSessionDiagnostics",
+          "when": "config.copilotLiveCostTracker.sdk.diagnostics.enabled"
+        }
+      ],
       "view/title": [
         {
           "command": "copilotLiveCostTracker.refresh",
           "when": "view == copilotLiveCostTracker.dashboard",
+          "group": "navigation"
+        },
+        {
+          "command": "copilotLiveCostTracker.refreshSessionDiagnostics",
+          "when": "view == copilotLiveCostTracker.sessionDiagnostics",
           "group": "navigation"
         }
       ]
@@ -207,6 +230,30 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "Show the Agent Host's background helper conversations (for example a single free `gpt-4o-mini` call) in session lists. A harness session counts as a helper when it has no chat log in `~/.copilot/session-state` and Copilot reported 0 AI credits for every call. Their tokens still count in totals and the per-model breakdown either way."
+        },
+        "copilotLiveCostTracker.cli.enabled": {
+          "type": "boolean",
+          "scope": "machine",
+          "default": true,
+          "markdownDescription": "Include verified local Copilot CLI event usage in costs, sessions, history and budgets. Partial and unreconciled sessions are excluded. Disabling hides saved CLI history."
+        },
+        "copilotLiveCostTracker.app.enabled": {
+          "type": "boolean",
+          "scope": "machine",
+          "default": true,
+          "markdownDescription": "Include verified local Copilot App event usage in costs, sessions, history and budgets. Partial and unreconciled sessions are excluded. Disabling hides saved App history."
+        },
+        "copilotLiveCostTracker.sdk.diagnostics.enabled": {
+          "type": "boolean",
+          "scope": "machine",
+          "default": false,
+          "description": "Show read-only CLI & App Diagnostics for troubleshooting. Opening the view inspects local session metadata and usage, including sources excluded from totals."
+        },
+        "copilotLiveCostTracker.sdk.otelFile": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "description": "Absolute local Copilot OTel JSONL file for CLI and App session details. Empty uses COPILOT_OTEL_FILE_EXPORTER_PATH if inherited by VS Code. Does not affect costs."
         },
         "copilotLiveCostTracker.history.enabled": {
           "type": "boolean",

@@ -69,9 +69,9 @@ A live dashboard in the Activity Bar sidebar (plus a full-window panel), refresh
 ## Requirements
 
 - **VS Code 1.146 or later** — including Insiders, VSCodium, and portable installs
-- GitHub Copilot Chat extension installed (this is where the usage data comes from)
+- GitHub Copilot Chat for VS Code usage, or local GitHub Copilot CLI / desktop App sessions
 - **Node.js 24 on your PATH** — the extension reads `agent-traces.db` through a background worker that runs your host's **system Node.js**, *not* the runtime bundled with VS Code. Node 24 (the version the native SQLite binding is built for) must be installed and on `PATH`.
-- **OpenTelemetry tracing enabled** in Copilot Chat (`github.copilot.chat.otel.dbSpanExporter.enabled`) — this is what populates the data source. Run **Copilot Live Cost & Token Tracker: Enable OpenTelemetry Tracing**, or accept the prompt the extension shows on first run. The same command also enables Copilot harness tracing (`chat.agentHost.otel.dbSpanExporter.enabled`) while `agentHost.enabled` is on.
+- **For VS Code Chat and Agents only:** enable OpenTelemetry tracing with **Copilot Live Cost & Token Tracker: Enable OpenTelemetry Tracing**. The command enables Chat tracing and, while `agentHost.enabled` is on, harness tracing. CLI and App usage does not require an exporter.
 
 ## Installation
 
@@ -102,7 +102,7 @@ Switch between the **Activity**, **Cost**, and **Models** tabs, and use the **7 
 
 To drill down, expand a session to see its individual prompts, then open a prompt to inspect its model calls, tool calls (arguments, results, errors), and subagent activity — each with its own token and cost contribution.
 
-Each session is badged with where it ran: **local** for built-in Copilot Chat (the VS Code chat panel) or **harness** for [Copilot harness sessions](#copilot-harness-sessions) from the Agents view.
+Each session is badged with where it ran: **local** for built-in Copilot Chat, **harness** for [Copilot harness sessions](#copilot-harness-sessions), or **CLI** / **App** for enabled local SDK sessions.
 
 Per-model rows may carry a small badge:
 
@@ -118,10 +118,61 @@ Next to the estimated cost, the sidebar and dashboard also show **Copilot report
 | Command | Description |
 |---------|-------------|
 | `Copilot Live Cost & Token Tracker: Refresh Cost Data` | Force an immediate data refresh |
+| `Copilot Live Cost & Token Tracker: Refresh CLI & App Diagnostics` | Open or refresh local session diagnostics (only when enabled) |
 | `Copilot Live Cost & Token Tracker: Reset Session Tracking` | Reset the current session counter and budget alerts |
 | `Copilot Live Cost & Token Tracker: Open Dashboard` | Open the full-window dashboard |
 | `Copilot Live Cost & Token Tracker: Open Settings` | Jump to extension settings |
 | `Copilot Live Cost & Token Tracker: Enable OpenTelemetry Tracing` | Turn on the Copilot settings that populate the data sources (Chat, and the Copilot harness while `agentHost.enabled` is on) |
+
+### CLI and desktop App sessions
+
+**CLI and App tracking are on by default.** Eligible local usage, including
+existing sessions, contributes to live totals, session lists, budget alerts and
+range views. Set `copilotLiveCostTracker.cli.enabled` or
+`copilotLiveCostTracker.app.enabled` to `false` in User Settings to exclude that
+source. These are machine settings: a workspace cannot opt you back in.
+The tracker reads the shared local Copilot home, not just the open project.
+Sessions outside VS Code can therefore trigger budget alerts.
+With history enabled, the tracker saves
+daily CLI and App summaries separately from Chat and harness history. Live logs
+take precedence, including corrections. Past days can use saved summaries after
+logs disappear. Disabling a source hides its history without deleting it.
+Today's costs and budget alerts use live records only.
+
+Open a CLI or App session to see model calls grouped by interaction. Prompt and
+response text is shown only for matching interaction IDs. Calls without a match
+remain visible as usage. The token story appears when its reported cost agrees
+with verified usage. The tracker does not save SDK prompts or responses in history.
+
+Completed tools are linked to their requesting call without retaining arguments
+or results. A tool's cost is a share of the model call, not an extra charge.
+A compaction can label an existing call or be a separate summary request.
+Separate requests require a matching index row and consistent session totals.
+Missing reasoning counts are shown as unavailable.
+
+For optional trace details, set `copilotLiveCostTracker.sdk.otelFile` to an
+absolute local JSONL export path, or let VS Code inherit `COPILOT_OTEL_FILE_EXPORTER_PATH`.
+Open a session in **Activity** and expand a matched call or tool to see native
+trace IDs, parent spans and duration. The reader starts with the latest 8 MiB,
+so older calls may have no matching trace. It keeps only selected metadata in
+memory and never enables an exporter or content capture. Trace details do not
+change costs, budgets or saved history.
+
+#### Troubleshooting missing sessions
+
+**CLI & App Diagnostics** is off by default. Set
+`copilotLiveCostTracker.sdk.diagnostics.enabled` to `true` in User Settings to
+show the sidebar view. Opening or refreshing it inspects local metadata and
+usage even for disabled sources, without changing totals. Expand a session
+for **Tracker readiness**, exclusion reasons and up to 20 recent calls.
+**Source evidence** compares the log preview (latest 4 MiB) and raw index.
+Never sum them: they can represent the same calls.
+
+Full accounting reads are limited to 32 MiB and 10,000 calls. Incomplete logs,
+unresolved compactions and index-only sessions are excluded. Even when an
+older index total matches the session checkpoint, individual rows may be
+inherited. A resumed session can appear before its index catches up when
+the verified event total agrees with the checkpoint.
 
 ### Configuration
 
@@ -141,6 +192,10 @@ All settings are under `copilotLiveCostTracker.*` in VS Code Settings:
 | `costDataSource` | `agent-traces-only` | Data source strategy: `agent-traces-only` (recommended) or `with-fallback` (use debug logs when `agent-traces.db` is unavailable; cache-write data is then missing) |
 | `agentHost.enabled` | `true` | Include Copilot harness sessions (VS Code Agents view) — see [Copilot harness sessions](#copilot-harness-sessions) |
 | `agentHost.showHelperSessions` | `false` | List the Agent Host's background helper conversations as sessions |
+| `cli.enabled` | `true` | Include verified local CLI event usage |
+| `app.enabled` | `true` | Include verified local App event usage |
+| `sdk.otelFile` | Empty | Optional local CLI/App trace export for session details |
+| `sdk.diagnostics.enabled` | `false` | Show read-only CLI & App Diagnostics |
 | `history.enabled` | `true` | Persist daily aggregates to disk |
 | `history.retentionDays` | `90` | Days to keep history files |
 | `history.scrapeInterval` | `30` | Poll cycles between history writes (30 cycles ≈ 5 min at the default 10s polling) |
@@ -166,7 +221,8 @@ Use `pricingOverrides` to price new or custom models. Keys are model-name patter
 
 ## Data Sources
 
-The extension reads from local Copilot databases in VS Code's user storage. The
+The extension reads from local Copilot files in VS Code's user storage and
+`COPILOT_HOME` (default `~/.copilot`). The
 location is resolved automatically per product flavour and OS (no path is
 hardcoded):
 
@@ -175,7 +231,9 @@ hardcoded):
 | `agent-traces.db` | Token counts, model, timing, cache read/write | Primary source (recommended) |
 | `agent-host-traces.db` | Same, for Copilot harness sessions | See [Copilot harness sessions](#copilot-harness-sessions) |
 | Debug logs (`main.jsonl`) | Token counts, model, timing | Fallback; no cache-write data |
-| `session-store.db` | Session metadata | Names, timestamps, branches |
+| `session-store.db` | Session metadata and SDK usage index | Names, timestamps, branches and accounting checks |
+| `workspace.yaml`, `data.db` | Client and local App metadata | Distinguishes CLI, local App and imported sessions |
+| `events.jsonl` | Owned SDK calls, interactions, tool and compaction events | Primary source for CLI/App usage |
 | `state.vscdb` | Chat session titles | User-visible conversation names |
 
 ### Copilot harness sessions
@@ -255,7 +313,7 @@ button shows the parent's calls greyed out. Built-in Chat sessions have no
 
 ## Known Limitations
 
-- Cache-write token data is only available from `agent-traces.db` (not debug logs)
+- Cache-write token data is available from native traces and verified SDK usage, not debug logs
 - Pricing for very new or custom models may require manual overrides
 - Cost figures are estimates based on public API pricing — actual billing may differ
 

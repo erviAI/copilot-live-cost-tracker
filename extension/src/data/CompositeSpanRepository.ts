@@ -3,11 +3,12 @@ import type { Span, ToolCallSpan } from '../domain/models.js';
 import { logger } from '../logger.js';
 
 type TraceSource = ISpanRepository & ITurnLabelProvider & IToolCallProvider & ICompactionSummaryProvider;
+type SourceRepository = ISpanRepository & Partial<ITurnLabelProvider & IToolCallProvider & ICompactionSummaryProvider>;
 
 /** A trace source plus a live toggle (re-read on every call, so settings apply without reload). */
 export interface CompositeSource {
   name: string;
-  repo: TraceSource;
+  repo: SourceRepository;
   enabled: () => boolean;
   /** Prompt labels for this source's turns; defaults to the trace repository's own. */
   labels?: ITurnLabelProvider;
@@ -24,11 +25,14 @@ export class CompositeSpanRepository implements TraceSource {
 
   private async available(): Promise<CompositeSource[]> {
     const enabled = this.sources.filter(s => s.enabled());
-    const checks = await Promise.all(enabled.map(s => s.repo.isAvailable().catch(() => false)));
+    const checks = await Promise.all(enabled.map(s => s.repo.isAvailable().catch(error => {
+      logger.warn(`Availability check failed for ${s.name}:`, error);
+      return false;
+    })));
     return enabled.filter((_, i) => checks[i]);
   }
 
-  private async collect<T>(op: string, read: (repo: TraceSource, source: CompositeSource) => Promise<T>): Promise<T[]> {
+  private async collect<T>(op: string, read: (repo: SourceRepository, source: CompositeSource) => Promise<T>): Promise<T[]> {
     const sources = await this.available();
     const settled = await Promise.allSettled(sources.map(s => read(s.repo, s)));
     const results: T[] = [];
@@ -68,21 +72,26 @@ export class CompositeSpanRepository implements TraceSource {
   }
 
   async getTurnLabels(sessionId: string): Promise<Map<string, string>> {
-    const maps = await this.collect('getTurnLabels', (repo, source) => (source.labels ?? repo).getTurnLabels(sessionId));
+    const maps = await this.collect('getTurnLabels', (repo, source) => {
+      return source.labels?.getTurnLabels(sessionId) ?? repo.getTurnLabels?.(sessionId) ?? Promise.resolve(new Map<string, string>());
+    });
     return new Map(maps.flatMap(m => [...m.entries()]));
   }
 
   async getToolSpansForSession(sessionId: string): Promise<Span[]> {
-    const spans = (await this.collect('getToolSpansForSession', r => r.getToolSpansForSession(sessionId))).flat();
+    const spans = (await this.collect('getToolSpansForSession', r =>
+      r.getToolSpansForSession?.(sessionId) ?? Promise.resolve([]))).flat();
     return spans.sort((a, b) => a.startTimeMs - b.startTimeMs);
   }
 
   async getToolCallsSince(timestampMs: number): Promise<ToolCallSpan[]> {
-    return (await this.collect('getToolCallsSince', r => r.getToolCallsSince(timestampMs))).flat();
+    return (await this.collect('getToolCallsSince', r =>
+      r.getToolCallsSince?.(timestampMs) ?? Promise.resolve([]))).flat();
   }
 
   async getCompactionSummary(spanId: string): Promise<string | null> {
-    const summaries = await this.collect('getCompactionSummary', r => r.getCompactionSummary(spanId));
+    const summaries = await this.collect('getCompactionSummary', r =>
+      r.getCompactionSummary?.(spanId) ?? Promise.resolve(null));
     return summaries.find(s => s !== null) ?? null;
   }
 
