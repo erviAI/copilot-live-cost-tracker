@@ -3,6 +3,13 @@
 All notable changes to the **Copilot Live Cost & Token Tracker** extension are
 documented in this file, with an emphasis on what changed for you, the user.
 
+## [1.11.0](https://github.com/erviAI/copilot-live-cost-tracker/compare/v1.10.0...v1.11.0) (2026-12-16)
+
+
+### Features
+
+* track local Copilot CLI and desktop App usage alongside VS Code ([#150](https://github.com/erviAI/copilot-live-cost-tracker/issues/150)) ([78ec06b](https://github.com/erviAI/copilot-live-cost-tracker/commit/78ec06b5c39882b0daf078ee10494ea9c433ae55))
+
 ## [1.10.0](https://github.com/erviAI/copilot-live-cost-tracker/compare/v1.9.0...v1.10.0) (2026-12-15)
 
 
