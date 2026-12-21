@@ -3,6 +3,13 @@
 All notable changes to the **Copilot Live Cost & Token Tracker** extension are
 documented in this file, with an emphasis on what changed for you, the user.
 
+## [1.11.1](https://github.com/erviAI/copilot-live-cost-tracker/compare/v1.11.0...v1.11.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **models:** add gemini-helium, kimi-k3.1-pro; drop claude-fable-5, gemini-3.8-flash, gemini-4-argon, grok-4.6 +2 more ([#152](https://github.com/erviAI/copilot-live-cost-tracker/issues/152)) ([c725500](https://github.com/erviAI/copilot-live-cost-tracker/commit/c725500be60d0e87b4b738c2898ecbdbdc0aadf1))
+
 ## [1.11.0](https://github.com/erviAI/copilot-live-cost-tracker/compare/v1.10.0...v1.11.0) (2026-12-16)
 
 
