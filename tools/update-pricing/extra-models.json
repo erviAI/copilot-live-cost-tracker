@@ -29,6 +29,12 @@
     "gemini-3.7-flash": { "input": 0.75, "output": 3.75, "cached": 0.075, "deprecated": true },
     "gpt-5.6-terra": { "input": 2, "output": 12, "cached": 0.2, "cacheWrite": 2.5, "longContext": {"thresholdTokens":272000,"input":4,"output":18,"cached":0.4,"cacheWrite":5}, "deprecated": true },
     "claude-opus-5": { "input": 5, "output": 25, "cached": 0.5, "cacheWrite": 6.25, "deprecated": true },
-    "claude-opus-4-8-(fast-mode)-(preview)": { "input": 10, "output": 50, "cached": 1, "cacheWrite": 12.5, "deprecated": true }
+    "claude-opus-4-8-(fast-mode)-(preview)": { "input": 10, "output": 50, "cached": 1, "cacheWrite": 12.5, "deprecated": true },
+    "claude-fable-5": { "input": 10, "output": 50, "cached": 1, "cacheWrite": 12.5, "deprecated": true },
+    "gemini-3.8-flash": { "input": 0.75, "output": 3.75, "cached": 0.075, "deprecated": true },
+    "gemini-4-argon": { "input": 4, "output": 20, "cached": 0.2, "deprecated": true },
+    "grok-4.6": { "input": 2, "output": 6, "cached": 0.5, "longContext": {"thresholdTokens":200000,"input":4,"output":12,"cached":1}, "deprecated": true },
+    "mai-code-1.1-flash": { "input": 0.2, "output": 1.2, "cached": 0.02, "deprecated": true },
+    "kimi-k3": { "input": 3, "output": 15, "cached": 0.3, "deprecated": true }
   }
 }
