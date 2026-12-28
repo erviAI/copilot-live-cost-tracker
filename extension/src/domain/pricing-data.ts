@@ -29,8 +29,10 @@ export const DEFAULT_PRICING: Record<string, ModelPricing> = {
   'claude-sonnet-4-6': { input: 3.00, output: 15.00, cached: 0.30, cacheWrite: 3.75 },
   'claude-opus-4-8': { input: 5.00, output: 25.00, cached: 0.50, cacheWrite: 6.25 },
   'claude-opus-5-5': { input: 4.00, output: 20.00, cached: 0.20, cacheWrite: 5.00 },
+  'claude-opus-5-6': { input: 4.00, output: 20.00, cached: 0.20, cacheWrite: 5.00 },
   'claude-sonnet-5': { input: 2.00, output: 10.00, cached: 0.20, cacheWrite: 2.50 },
   'claude-sonnet-5-5': { input: 2.00, output: 10.00, cached: 0.10, cacheWrite: 2.50 },
+  'claude-sonnet-5-6': { input: 2.00, output: 10.00, cached: 0.10, cacheWrite: 2.50 },
   'claude-fable-5-1': { input: 10.00, output: 50.00, cached: 0.25, cacheWrite: 12.50 },
   'claude-fable-5-2': { input: 8.00, output: 40.00, cached: 0.20, cacheWrite: 10.00 },
 
